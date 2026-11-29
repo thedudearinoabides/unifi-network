@@ -8,7 +8,7 @@
 #      versions never change here),
 #   2. masks console gettys, which have no TTY in a container,
 #   3. adds a small, reviewed entrypoint.
-ARG BASE
+ARG BASE=uosbase
 FROM ${BASE}
 
 ARG UOS_VERSION

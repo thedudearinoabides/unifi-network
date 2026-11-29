@@ -37,6 +37,27 @@ the installer's SHA-256 (so the installer is only downloaded when Ubiquiti
 ships a new one), and Buildx reuses layers through the GitHub Actions cache.
 The security-update layer is always rebuilt so new fixes land every day.
 
+## Known vulnerabilities
+
+Every image is scanned in full, including Ubiquiti's own applications, and the
+results are published so you can decide for yourself:
+
+- each run's summary has a table of findings by severity, split into
+  Ubiquiti's applications and everything else;
+- the repository's **Security** tab lists every finding;
+- every published image carries a signed vulnerability attestation:
+
+  ```sh
+  cosign verify-attestation --type vuln \
+    --certificate-identity-regexp '^https://github.com/thedudearinoabides/unifi-os-server/' \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+    ghcr.io/thedudearinoabides/unifi-os-server:latest | jq -r .payload | base64 -d | jq .predicate
+  ```
+
+Findings in Ubiquiti's applications (for example the libraries bundled in the
+UniFi Network application) can only be fixed by Ubiquiti, so they are reported
+but do not block a release. Fixable findings anywhere else do.
+
 ## Tags
 
 | Tag | Meaning |

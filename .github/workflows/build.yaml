@@ -170,10 +170,17 @@ jobs:
         with:
           cache: true
 
-      - name: Vulnerability report (all severities, for the Security tab)
+      # Full scan of everything in the image, Ubiquiti's applications
+      # included, so users can see exactly what they are running. It goes to
+      # the run summary, the Security tab, the run's artifacts and, once
+      # pushed, a signed vulnerability attestation on the image itself.
+      - name: Vulnerability report (everything, including Ubiquiti's apps)
         run: |
-          trivy image --scanners vuln --format sarif --output trivy.sarif "uos:${VERSION}" || true
-          trivy image --scanners vuln --format table --severity MEDIUM,HIGH,CRITICAL "uos:${VERSION}" > trivy.txt || true
+          trivy image --scanners vuln --format json --output trivy.json "uos:${VERSION}"
+          trivy convert --format sarif --output trivy.sarif trivy.json
+          trivy convert --format table --severity MEDIUM,HIGH,CRITICAL --output trivy.txt trivy.json
+          trivy convert --format cosign-vuln --output vuln.cosign.json trivy.json
+          bash scripts/scan-summary.sh trivy.json .trivy-vendor-paths "linux/${{ matrix.arch }}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload SARIF
         if: always() && hashFiles('trivy.sarif') != ''
@@ -252,12 +259,23 @@ jobs:
         run: trivy image --format spdx-json --output sbom.spdx.json "uos:${VERSION}"
 
       - name: Attest SBOM
-        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.push.outputs.digest }}
           sbom-path: sbom.spdx.json
           push-to-registry: true
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # Signed copy of the full vulnerability scan, attached to the image.
+      # Anyone can read it with:
+      #   cosign verify-attestation --type vuln <image> ... | jq -r .payload | base64 -d
+      - name: Attest vulnerability scan
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign attest --yes --type vuln --predicate vuln.cosign.json "${IMAGE}@${DIGEST}"
 
       - name: Record digest
         env:
@@ -279,6 +297,7 @@ jobs:
         with:
           name: trivy-report-${{ matrix.arch }}
           path: |
+            trivy.json
             trivy.txt
             trivy.sarif
             sbom.spdx.json
