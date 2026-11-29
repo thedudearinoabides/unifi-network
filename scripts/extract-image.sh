@@ -12,6 +12,8 @@ trap 'rm -rf "$work"' EXIT
 
 cp "$installer" "$work/installer.bin"
 ( cd "$work" && binwalk --extract --quiet installer.bin >/dev/null )
+# binwalk keeps the archive's stored modes, which can be unreadable
+chmod -R u+rwX "$work"
 
 mapfile -t tars < <(find "$work" -type f -name 'image.tar' -size +10M)
 if [ "${#tars[@]}" -ne 1 ]; then
