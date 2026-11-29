@@ -1,0 +1,214 @@
+name: build-scan-publish
+
+# Runs every day, plus on demand and on changes to main. Each run:
+#   1. asks Ubiquiti's firmware API for the newest UniFi OS Server release,
+#   2. downloads the installer from fw-download.ubnt.com and checks its SHA-256,
+#   3. extracts the container image (the installer is never executed),
+#   4. builds the thin layer in this repo (distro security updates + entrypoint),
+#   5. fails if Trivy finds any fixable MEDIUM, HIGH or CRITICAL vulnerability,
+#   6. boots the image and waits for the web UI,
+#   7. only then pushes <version>, <major>, latest and a dated tag, signs the
+#      image with Sigstore (keyless) and attaches an SBOM attestation.
+# A failed scan leaves the previously published tags untouched.
+
+on:
+  schedule:
+    - cron: "23 9 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-scan-publish
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Image name
+        id: name
+        run: echo "image=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve latest UniFi OS Server release
+        id: rel
+        run: bash scripts/resolve-release.sh linux-x64
+
+      # The extracted base image only changes when Ubiquiti ships a new
+      # installer, so it is cached under the installer's SHA-256. Daily runs
+      # skip the 800 MB download and the extraction.
+      - name: Restore extracted base image
+        id: basecache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/uos-base-oci
+          key: uos-base-oci-${{ steps.rel.outputs.sha256 }}
+
+      - name: Install extraction tools
+        if: steps.basecache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq binwalk skopeo jq
+
+      - name: Download installer and verify SHA-256
+        if: steps.basecache.outputs.cache-hit != 'true'
+        env:
+          URL: ${{ steps.rel.outputs.url }}
+          SHA256: ${{ steps.rel.outputs.sha256 }}
+        run: |
+          curl -fL --retry 5 --retry-delay 10 -o "$RUNNER_TEMP/installer.bin" "$URL"
+          echo "${SHA256}  $RUNNER_TEMP/installer.bin" | sha256sum -c -
+
+      - name: Extract base image (installer is not executed)
+        if: steps.basecache.outputs.cache-hit != 'true'
+        run: |
+          bash scripts/extract-image.sh "$RUNNER_TEMP/installer.bin" "$RUNNER_TEMP/uos-base-oci"
+          rm -f "$RUNNER_TEMP/installer.bin"
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # Layer cache in the GitHub Actions cache. The apt upgrade layer is
+      # keyed by the day, so security updates are picked up every run while
+      # the rest of the build is reused.
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          build-contexts: |
+            uosbase=oci-layout://${{ runner.temp }}/uos-base-oci:base
+          build-args: |
+            BASE=uosbase
+            UOS_VERSION=${{ steps.rel.outputs.version }}
+            APT_REFRESH=${{ github.run_id }}
+          labels: |
+            org.opencontainers.image.title=UniFi OS Server
+            org.opencontainers.image.version=${{ steps.rel.outputs.version }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            com.ui.installer.sha256=${{ steps.rel.outputs.sha256 }}
+          tags: uos:${{ steps.rel.outputs.version }}
+          load: true
+          push: false
+          provenance: false
+          cache-from: type=gha,scope=uos-${{ steps.rel.outputs.version }}
+          cache-to: type=gha,mode=max,scope=uos-${{ steps.rel.outputs.version }}
+
+      - name: Set up Trivy
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          cache: true
+
+      - name: Vulnerability report (all severities, for the Security tab)
+        if: always() && steps.rel.outputs.version != ''
+        env:
+          VERSION: ${{ steps.rel.outputs.version }}
+        run: |
+          trivy image --scanners vuln --format sarif --output trivy.sarif "uos:${VERSION}" || true
+          trivy image --scanners vuln --format table --severity MEDIUM,HIGH,CRITICAL "uos:${VERSION}" | tee trivy.txt || true
+
+      - name: Upload SARIF
+        if: always() && hashFiles('trivy.sarif') != ''
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: trivy.sarif
+          category: trivy-image
+
+      - name: Scan gate (fail on fixable MEDIUM or higher)
+        env:
+          VERSION: ${{ steps.rel.outputs.version }}
+        run: |
+          trivy image \
+            --scanners vuln \
+            --severity MEDIUM,HIGH,CRITICAL \
+            --ignore-unfixed \
+            --exit-code 1 \
+            --format table \
+            "uos:${VERSION}"
+
+      - name: Smoke test (boots under systemd, web UI answers)
+        env:
+          VERSION: ${{ steps.rel.outputs.version }}
+        run: bash scripts/smoke-test.sh "uos:${VERSION}"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push tags
+        id: push
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+          VERSION: ${{ steps.rel.outputs.version }}
+          MAJOR: ${{ steps.rel.outputs.major }}
+        run: |
+          set -euo pipefail
+          dated="${VERSION}-$(date -u +%Y%m%d)"
+          for t in "$VERSION" "$MAJOR" latest "$dated"; do
+            docker tag "uos:${VERSION}" "${IMAGE}:${t}"
+            docker push --quiet "${IMAGE}:${t}"
+          done
+          digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "${IMAGE}:${VERSION}")"
+          digest="${digest#*@}"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Published ${IMAGE}"
+            echo "UniFi OS Server **${VERSION}**, digest \`${digest}\`"
+            echo "Tags: \`${VERSION}\`, \`${MAJOR}\`, \`latest\`, \`${dated}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: SBOM
+        env:
+          VERSION: ${{ steps.rel.outputs.version }}
+        run: trivy image --format spdx-json --output sbom.spdx.json "uos:${VERSION}"
+
+      - name: Attest SBOM
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-name: ${{ steps.name.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          sbom-path: sbom.spdx.json
+          push-to-registry: true
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign (keyless)
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+
+      - name: Keep scan report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-report
+          path: |
+            trivy.txt
+            trivy.sarif
+            sbom.spdx.json
+          if-no-files-found: ignore
+          retention-days: 30
