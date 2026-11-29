@@ -1,0 +1,16 @@
+# Ubiquiti's own applications inside the image. Vulnerabilities in these are
+# fixed only by a new UniFi OS Server release, so the scan gate skips them.
+# They are still scanned and reported (full report artifact + Security tab).
+# One Trivy --skip-dirs pattern per line.
+
+# UniFi Network application (ace.jar and its bundled libraries)
+/usr/lib/unifi
+/usr/lib/unifi/**
+
+# UniFi OS core and other UniFi/UOS application files
+/usr/share/unifi*/**
+/usr/lib/unifi-*/**
+/usr/share/uos*/**
+/usr/lib/uos*/**
+/usr/lib/ulp-go/**
+/usr/share/ulp-go/**

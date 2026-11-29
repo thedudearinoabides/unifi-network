@@ -1,6 +1,7 @@
 # UniFi OS Server for Docker
 
-A Docker image of Ubiquiti's UniFi OS Server, built every day from Ubiquiti's
+A multi-arch (linux/amd64, linux/arm64) Docker image of Ubiquiti's UniFi OS
+Server, built every day on native runners (no emulation) from Ubiquiti's
 official installer, vulnerability-scanned, and published to GHCR. Not
 affiliated with or supported by Ubiquiti.
 
@@ -18,12 +19,18 @@ The [build workflow](.github/workflows/build.yaml) runs daily (and on demand):
    security updates from the distro's own repositories, masked gettys, and a
    short [entrypoint](entrypoint.sh). Ubiquiti's software is not modified.
 5. **Fails the run if Trivy finds any fixable vulnerability rated MEDIUM or
-   higher.** Full results go to the repository's Security tab.
+   higher outside Ubiquiti's own applications.** Ubiquiti's application
+   files (listed in [.trivy-vendor-paths](.trivy-vendor-paths)) only change
+   with a new UniFi OS Server release, so they do not block the build; they
+   are still scanned, and every finding goes to the repository's Security tab
+   and the run's report artifact.
 6. Boots the image under systemd and waits for the web UI.
-7. Only then pushes the tags, signs the image with Sigstore (keyless, tied to
-   this repository's workflow) and attaches an SPDX SBOM attestation.
+7. Pushes each architecture by digest with an SPDX SBOM attestation.
 
-A failed run never touches the tags already published.
+Each architecture builds on its own native GitHub runner (`ubuntu-24.04` and
+`ubuntu-24.04-arm`), with no QEMU emulation. Only when both pass is the
+multi-arch manifest tagged and signed with Sigstore (keyless, tied to this
+repository's workflow). A failed run never touches the tags already published.
 
 Builds are cached: the extracted base image is kept in the Actions cache under
 the installer's SHA-256 (so the installer is only downloaded when Ubiquiti
