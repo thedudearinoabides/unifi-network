@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
-# Boot the built image under systemd and wait for the UniFi OS web UI.
+# Boot the built image the way it is meant to be run (hardened runtime
+# options from the README) and wait for the UniFi OS web UI. Then print a
+# runtime report: what runs, what listens, what has elevated rights.
 # Usage: smoke-test.sh <image>
 set -euo pipefail
 
 image="$1"
 name="uos-smoke"
+report="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
 
 docker rm -f "$name" >/dev/null 2>&1 || true
-docker run -d --name "$name" \
+# shellcheck disable=SC2086
+docker run -d --name "$name" ${SMOKE_RUN_OPTS:-} \
   --cgroupns=host \
   -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
   --cap-add NET_RAW --cap-add NET_ADMIN \
@@ -31,5 +35,53 @@ until code="$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:11443/)"
   sleep 10
 done
 echo "web UI answered HTTP $code after ${SECONDS}s"
-docker exec "$name" systemctl --failed --no-pager || true
+
+# Give the remaining services a moment, then require a clean systemd state.
+sleep 30
+state="$(docker exec "$name" systemctl is-system-running 2>/dev/null || true)"
+failed="$(docker exec "$name" systemctl --failed --no-legend --plain 2>/dev/null || true)"
+
+x() { docker exec "$name" sh -c "$1" 2>/dev/null || true; }
+{
+  echo "### Runtime report ($(docker exec "$name" uname -m))"
+  echo
+  echo "- systemd state: \`${state}\`"
+  echo "- web UI: HTTP ${code} after ${SECONDS}s"
+  echo
+  echo "<details><summary>Failed units</summary>"; echo; echo '```'; echo "${failed:-none}"; echo '```'; echo "</details>"
+  echo "<details><summary>Running services</summary>"; echo; echo '```'
+  x "systemctl list-units --type=service --state=running --no-legend --plain | awk '{print \$1}'"
+  echo '```'; echo "</details>"
+  echo "<details><summary>Enabled services and timers</summary>"; echo; echo '```'
+  x "systemctl list-unit-files --type=service,timer --state=enabled --no-legend --plain | awk '{print \$1}'"
+  echo '```'; echo "</details>"
+  echo "<details><summary>Listening sockets</summary>"; echo; echo '```'
+  x "ss -Hlntup | awk '{print \$1, \$5, \$7}' | sort -u"
+  echo '```'; echo "</details>"
+  echo "<details><summary>setuid / setgid files</summary>"; echo; echo '```'
+  x "find / -xdev -perm /6000 -type f 2>/dev/null"
+  echo '```'; echo "</details>"
+  echo "<details><summary>Accounts with a login shell</summary>"; echo; echo '```'
+  x "awk -F: '\$7 !~ /(nologin|false)\$/ {print \$1\":\"\$7}' /etc/passwd"
+  echo '```'; echo "</details>"
+  echo "<details><summary>Processes by user</summary>"; echo; echo '```'
+  x "ps -eo user=,comm= | sort | uniq -c | sort -rn"
+  echo '```'; echo "</details>"
+  echo "<details><summary>Capabilities of PID 1</summary>"; echo; echo '```'
+  x "grep -E 'Cap(Eff|Bnd)' /proc/1/status"
+  echo '```'; echo "</details>"
+  echo "<details><summary>Largest packages (KiB)</summary>"; echo; echo '```'
+  x "dpkg-query -W -f='\${Installed-Size} \${Package}\n' | sort -rn | head -40"
+  echo '```'; echo "</details>"
+  echo "<details><summary>Disk use</summary>"; echo; echo '```'
+  x "du -sh /usr /usr/share/doc /usr/share/man /usr/share/locale /usr/lib/unifi /usr/share/unifi-core /var/lib/apt/lists 2>/dev/null"
+  echo '```'; echo "</details>"
+} >> "$report"
+
 docker rm -f "$name" >/dev/null
+
+if [ "$state" != running ]; then
+  echo "systemd is '${state}', not 'running'; failed units:" >&2
+  echo "$failed" >&2
+  exit 1
+fi

@@ -1,0 +1,10 @@
+# Findings accepted on purpose. Each needs a reason; review on every change.
+
+# DS-0002 "Specify at least 1 USER command with non-root user"
+# UniFi OS Server is a full systemd system: PID 1 must be systemd running as
+# root, which then starts every UniFi service under its own unprivileged user
+# (unifi, mongodb, postgres, rabbitmq, nginx, ...). A USER line would stop
+# systemd from booting. The container is instead confined at runtime: all
+# capabilities dropped except the few systemd needs, no-new-privileges,
+# a PID limit, and no access to the host network (see README "Run").
+DS-0002

@@ -78,9 +78,9 @@ runs:
         context: .
         platforms: linux/${{ inputs.arch }}
         build-contexts: |
-          uosbase=oci-layout://${{ runner.temp }}/uos-base-oci:base
+          uosbase:extracted=oci-layout://${{ runner.temp }}/uos-base-oci:base
         build-args: |
-          BASE=uosbase
+          BASE=uosbase:extracted
           UOS_VERSION=${{ inputs.version }}
           APT_REFRESH=${{ github.run_id }}
         labels: |
@@ -105,9 +105,9 @@ runs:
         context: .
         platforms: linux/${{ inputs.arch }}
         build-contexts: |
-          uosbase=oci-layout://${{ runner.temp }}/uos-base-oci:base
+          uosbase:extracted=oci-layout://${{ runner.temp }}/uos-base-oci:base
         build-args: |
-          BASE=uosbase
+          BASE=uosbase:extracted
           UOS_VERSION=${{ inputs.version }}
           APT_REFRESH=${{ github.run_id }}
         labels: |

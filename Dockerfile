@@ -8,7 +8,7 @@
 #      versions never change here),
 #   2. masks console gettys, which have no TTY in a container,
 #   3. adds a small, reviewed entrypoint.
-ARG BASE=uosbase
+ARG BASE=uosbase:extracted
 FROM ${BASE}
 
 ARG UOS_VERSION
@@ -42,6 +42,10 @@ RUN echo "apt refresh ${APT_REFRESH}" >/dev/null; \
     done
 
 COPY --chmod=0755 entrypoint.sh /usr/local/sbin/uos-entrypoint
+
+# Healthy once the UniFi OS web UI answers on the local HTTPS port.
+HEALTHCHECK --interval=60s --timeout=10s --start-period=10m --retries=3 \
+  CMD curl -fsk -o /dev/null https://127.0.0.1/ || exit 1
 
 STOPSIGNAL SIGRTMIN+3
 ENTRYPOINT ["/usr/local/sbin/uos-entrypoint"]

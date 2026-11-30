@@ -134,6 +134,7 @@ jobs:
       - name: Set up Trivy
         uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
         with:
+          version: v0.76.2
           cache: true
 
       - name: Vulnerability report (everything, including Ubiquiti's apps)
@@ -188,7 +189,7 @@ jobs:
           persist-credentials: false
 
       - name: Build
-        uses: ./.github/actions/build-image
+        uses: $/.github/actions/build-image
         with:
           arch: ${{ matrix.arch }}
           version: ${{ needs.resolve.outputs.version }}
@@ -200,6 +201,7 @@ jobs:
       - name: Set up Trivy
         uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
         with:
+          version: v0.76.2
           cache: true
 
       # Full scan of everything in the image, Ubiquiti's applications
@@ -296,7 +298,7 @@ jobs:
       # Same inputs, build time and cache as the tested build.
       - name: Rebuild from cache and push by digest
         id: build
-        uses: ./.github/actions/build-image
+        uses: $/.github/actions/build-image
         with:
           arch: ${{ matrix.arch }}
           version: ${{ needs.resolve.outputs.version }}
