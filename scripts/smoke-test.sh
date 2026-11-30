@@ -9,12 +9,21 @@ image="$1"
 name="uos-smoke"
 report="runtime-report.md"
 
+# Hardened runtime, the same options the README documents: every capability
+# dropped except the ones systemd and UniFi OS use, no privilege escalation
+# through setuid files, and a process limit.
+caps=(CHOWN DAC_OVERRIDE FOWNER FSETID KILL SETGID SETUID SETPCAP
+      NET_BIND_SERVICE NET_RAW NET_ADMIN AUDIT_WRITE)
+cap_args=(--cap-drop ALL)
+for c in "${caps[@]}"; do cap_args+=(--cap-add "$c"); done
+
 docker rm -f "$name" >/dev/null 2>&1 || true
-# shellcheck disable=SC2086
-docker run -d --name "$name" ${SMOKE_RUN_OPTS:-} \
+docker run -d --name "$name" \
+  "${cap_args[@]}" \
+  --security-opt no-new-privileges \
+  --pids-limit 4096 \
   --cgroupns=host \
   -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
-  --cap-add NET_RAW --cap-add NET_ADMIN \
   --tmpfs /run:exec --tmpfs /run/lock --tmpfs /tmp:exec \
   --tmpfs /var/lib/journal --tmpfs /var/opt/unifi/tmp:size=64m \
   -e UOS_SYSTEM_IP=127.0.0.1 \
@@ -36,6 +45,18 @@ until code="$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:11443/)"
 done
 echo "web UI answered HTTP $code after ${SECONDS}s"
 
+# The UniFi Network application (device inform port 8080) must come up too.
+until docker exec "$name" curl -fs http://127.0.0.1:8080/status 2>/dev/null | grep -q '"rc":"ok"'; do
+  if [ "$SECONDS" -ge "$deadline" ]; then
+    echo "UniFi Network application did not report ready on :8080/status" >&2
+    docker exec "$name" systemctl status unifi.service --no-pager >&2 || true
+    exit 1
+  fi
+  sleep 10
+done
+network_at=$SECONDS
+echo "UniFi Network application ready after ${network_at}s"
+
 # Give the remaining services a moment, then require a clean systemd state.
 sleep 30
 state="$(docker exec "$name" systemctl is-system-running 2>/dev/null || true)"
@@ -46,7 +67,8 @@ x() { docker exec "$name" sh -c "$1" 2>/dev/null || true; }
   echo "### Runtime report ($(docker exec "$name" uname -m))"
   echo
   echo "- systemd state: \`${state}\`"
-  echo "- web UI: HTTP ${code} after ${SECONDS}s"
+  echo "- web UI: HTTP ${code}; UniFi Network ready after ${network_at}s"
+  echo "- runtime: \`--cap-drop ALL --cap-add ${caps[*]}\`, \`no-new-privileges\`, \`--pids-limit 4096\`"
   echo
   echo "<details><summary>Failed units</summary>"; echo; echo '```'; echo "${failed:-none}"; echo '```'; echo "</details>"
   echo "<details><summary>Running services</summary>"; echo; echo '```'

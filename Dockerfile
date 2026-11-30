@@ -2,46 +2,85 @@
 #
 # BASE is the image extracted (unchanged) from the installer that CI downloads
 # from fw-download.ubnt.com and verifies against Ubiquiti's published SHA-256.
-# This layer only:
-#   1. applies pending Debian/Ubuntu security updates from the distro's own
-#      repositories (Ubiquiti's own apt sources are left out, so UniFi app
-#      versions never change here),
-#   2. masks console gettys, which have no TTY in a container,
-#   3. adds a small, reviewed entrypoint.
+# On top of it this file only:
+#   1. applies pending Debian security updates from Debian's own repositories
+#      (Ubiquiti's apt sources are left out, so UniFi app versions never
+#      change here),
+#   2. hardens the system without touching UniFi's own services: masks units
+#      that have no purpose in a container, removes setuid/setgid bits that
+#      nothing in UniFi OS uses, and drops documentation and extra locales,
+#   3. adds a small, reviewed entrypoint,
+#   4. flattens everything into one layer, so removed files really leave the
+#      image instead of hiding in a lower layer.
 ARG BASE=uosbase:extracted
-FROM ${BASE}
-
-ARG UOS_VERSION
-ENV container=docker \
-    UOS_VERSION=${UOS_VERSION}
+FROM ${BASE} AS hardened
 
 # Changes every CI run so the security-update layer is never served stale
 # from the build cache; the base image layers above it still are.
 ARG APT_REFRESH=manual
 RUN echo "apt refresh ${APT_REFRESH}" >/dev/null; \
     set -eu; \
-    if command -v apt-get >/dev/null 2>&1; then \
-      mkdir -p /tmp/apt-sources; \
-      for f in /etc/apt/sources.list.d/*; do \
-        [ -e "$f" ] || continue; \
-        if ! grep -qE 'deb\.debian\.org|security\.debian\.org|archive\.ubuntu\.com|security\.ubuntu\.com' "$f"; then \
-          mv "$f" /tmp/apt-sources/; \
-        fi; \
-      done; \
-      apt-get update; \
-      DEBIAN_FRONTEND=noninteractive apt-get -y \
-        -o Dpkg::Options::=--force-confold -o Dpkg::Options::=--force-confdef \
-        --no-install-recommends upgrade; \
-      mv /tmp/apt-sources/* /etc/apt/sources.list.d/ 2>/dev/null || true; \
-      rmdir /tmp/apt-sources; \
-      apt-get clean; \
-      rm -rf /var/lib/apt/lists/*; \
-    fi; \
-    for u in getty@.service serial-getty@.service console-getty.service getty.target; do \
+    mkdir -p /tmp/apt-sources; \
+    for f in /etc/apt/sources.list.d/*; do \
+      [ -e "$f" ] || continue; \
+      if ! grep -qE 'deb\.debian\.org|security\.debian\.org' "$f"; then \
+        mv "$f" /tmp/apt-sources/; \
+      fi; \
+    done; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get -y \
+      -o Dpkg::Options::=--force-confold -o Dpkg::Options::=--force-confdef \
+      --no-install-recommends upgrade; \
+    mv /tmp/apt-sources/* /etc/apt/sources.list.d/ 2>/dev/null || true; \
+    rmdir /tmp/apt-sources; \
+    apt-get clean; \
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/*.bin
+
+# Units with no purpose in a container: console gettys (no TTY), SNMP agent
+# (listens on UDP 161, unused by UniFi OS), disk maintenance (no block
+# devices), and unattended apt runs (the image is rebuilt instead).
+RUN set -eu; \
+    for u in getty@.service serial-getty@.service console-getty.service getty.target \
+             snmpd.service smartmontools.service systemd-pstore.service \
+             e2scrub_reap.service e2scrub_all.timer fstrim.timer \
+             apt-daily.timer apt-daily-upgrade.timer; do \
       ln -sf /dev/null "/etc/systemd/system/$u"; \
     done
 
+# setuid/setgid: every UniFi service is started by systemd as root and drops
+# to its own user itself, so these helpers are never needed. sudo keeps its
+# bit only if a sudoers rule exists for some account.
+RUN set -eu; \
+    for f in /usr/bin/chsh /usr/bin/chfn /usr/bin/chage /usr/bin/expiry \
+             /usr/bin/gpasswd /usr/bin/newgrp /usr/bin/passwd /bin/su \
+             /bin/mount /bin/umount /usr/bin/ssh-agent /usr/bin/crontab \
+             /usr/lib/openssh/ssh-keysign /sbin/unix_chkpwd; do \
+      if [ -e "$f" ]; then chmod u-s,g-s "$f"; fi; \
+    done; \
+    if grep -rhsvE '^[[:space:]]*(#|$|Defaults)' /etc/sudoers /etc/sudoers.d/ | grep -q .; then \
+      echo "sudoers rules present: keeping sudo setuid"; \
+    else \
+      chmod u-s,g-s /usr/bin/sudo; \
+    fi; \
+    echo "remaining setuid/setgid:"; find / -xdev -perm /6000 -type f
+
+# Documentation (licence files are kept), man pages and non-English locales.
+RUN set -eu; \
+    find /usr/share/doc -type f ! -name copyright -delete; \
+    find /usr/share/doc -type d -empty -delete; \
+    rm -rf /usr/share/man/* /usr/share/info/* /usr/share/lintian /usr/share/linda; \
+    find /usr/share/locale -mindepth 1 -maxdepth 1 -type d ! -name 'en' ! -name 'en_US' -exec rm -rf {} +; \
+    rm -rf /var/cache/debconf/*-old /var/lib/dpkg/*-old
+
 COPY --chmod=0755 entrypoint.sh /usr/local/sbin/uos-entrypoint
+
+FROM scratch
+COPY --from=hardened / /
+
+ARG UOS_VERSION
+ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    container=docker \
+    UOS_VERSION=${UOS_VERSION}
 
 # Healthy once the UniFi OS web UI answers on the local HTTPS port.
 HEALTHCHECK --interval=60s --timeout=10s --start-period=10m --retries=3 \
