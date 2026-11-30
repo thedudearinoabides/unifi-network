@@ -189,7 +189,7 @@ jobs:
           persist-credentials: false
 
       - name: Build
-        uses: $/.github/actions/build-image
+        uses: ./.github/actions/build-image
         with:
           arch: ${{ matrix.arch }}
           version: ${{ needs.resolve.outputs.version }}
@@ -256,6 +256,50 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+  # TEMPORARY: runtime hardening probes, one boot per variant.
+  probe:
+    needs: [resolve, test]
+    if: needs.resolve.outputs.build == 'true' && github.ref != 'refs/heads/main'
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [base, -CHOWN, -DAC_OVERRIDE, -FOWNER, -FSETID, -KILL, -SETGID, -SETUID, -SETPCAP, -NET_BIND_SERVICE, -NET_RAW, -NET_ADMIN, -AUDIT_WRITE, ro]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.resolve.outputs.version }}
+      VARIANT: ${{ matrix.variant }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build
+        uses: ./.github/actions/build-image
+        with:
+          arch: amd64
+          version: ${{ needs.resolve.outputs.version }}
+          url: ${{ needs.resolve.outputs.url_amd64 }}
+          sha256: ${{ needs.resolve.outputs.sha256_amd64 }}
+          source-date-epoch: ${{ needs.resolve.outputs.epoch }}
+
+      - name: Probe
+        run: bash scripts/probe.sh "uos:${VERSION}" "$VARIANT"
+
+      - name: Keep probe output
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: probe${{ matrix.variant }}
+          path: |
+            probe-*.md
+            diff-*.txt
+          if-no-files-found: ignore
+          retention-days: 3
+
   push:
     needs: [resolve, test]
     if: needs.resolve.outputs.publish == 'true'
@@ -299,7 +343,7 @@ jobs:
       # Same inputs, build time and cache as the tested build.
       - name: Rebuild from cache and push by digest
         id: build
-        uses: $/.github/actions/build-image
+        uses: ./.github/actions/build-image
         with:
           arch: ${{ matrix.arch }}
           version: ${{ needs.resolve.outputs.version }}

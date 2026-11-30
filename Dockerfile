@@ -48,16 +48,18 @@ RUN set -eu; \
     done
 
 # setuid/setgid: every UniFi service is started by systemd as root and drops
-# to its own user itself, so these helpers are never needed. sudo keeps its
-# bit only if a sudoers rule exists for some account.
+# to its own user itself, so these helpers are never needed. dbus system bus
+# activation goes through systemd here, so the dbus launch helper is unused.
+# sudo keeps its bit only if a sudoers rule exists for some account.
 RUN set -eu; \
     for f in /usr/bin/chsh /usr/bin/chfn /usr/bin/chage /usr/bin/expiry \
              /usr/bin/gpasswd /usr/bin/newgrp /usr/bin/passwd /bin/su \
              /bin/mount /bin/umount /usr/bin/ssh-agent /usr/bin/crontab \
-             /usr/lib/openssh/ssh-keysign /sbin/unix_chkpwd; do \
+             /usr/lib/openssh/ssh-keysign /sbin/unix_chkpwd \
+             /usr/lib/dbus-1.0/dbus-daemon-launch-helper; do \
       if [ -e "$f" ]; then chmod u-s,g-s "$f"; fi; \
     done; \
-    if grep -rhsvE '^[[:space:]]*(#|$|Defaults)' /etc/sudoers /etc/sudoers.d/ | grep -q .; then \
+    if grep -rhsqvE '^[[:space:]]*(#|$|Defaults)' /etc/sudoers /etc/sudoers.d/; then \
       echo "sudoers rules present: keeping sudo setuid"; \
     else \
       chmod u-s,g-s /usr/bin/sudo; \
@@ -72,9 +74,24 @@ RUN set -eu; \
     find /usr/share/locale -mindepth 1 -maxdepth 1 -type d ! -name 'en' ! -name 'en_US' -exec rm -rf {} +; \
     rm -rf /var/cache/debconf/*-old /var/lib/dpkg/*-old
 
+# Product metadata and the MongoDB unit alias UniFi OS expects, written at
+# build time so the entrypoint does not need to modify the image at start.
+ARG UOS_VERSION
+RUN set -eu; \
+    [ -s /usr/lib/app_model ] || echo UOSSERVER > /usr/lib/app_model; \
+    if [ -n "${UOS_VERSION:-}" ]; then \
+      echo "UOSSERVER.0000000.${UOS_VERSION}.0000000.000000.0000" > /usr/lib/version; \
+    fi; \
+    if [ -f /lib/systemd/system/mongodb.service ]; then \
+      ln -sfn /lib/systemd/system/mongodb.service /etc/systemd/system/unifi-mongodb.service; \
+    fi
+
 COPY --chmod=0755 entrypoint.sh /usr/local/sbin/uos-entrypoint
 
+# One layer, so files removed above are really gone instead of hidden under
+# a whiteout. Copying the whole filesystem is the point here (DL3067).
 FROM scratch
+# hadolint ignore=DL3067
 COPY --from=hardened / /
 
 ARG UOS_VERSION

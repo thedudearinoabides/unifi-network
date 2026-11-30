@@ -22,11 +22,14 @@ elif [ ! -s /data/uos_uuid ]; then
   log "generated new controller UUID"
 fi
 
-# Product metadata UniFi OS reads at startup.
+# Product metadata UniFi OS reads at startup. The image already has it (see
+# the Dockerfile); it is only rewritten when it differs, so a read-only root
+# filesystem is never written to here.
 APP_MODEL="UOSSERVER"
 [ -s /usr/lib/app_model ] || echo "$APP_MODEL" > /usr/lib/app_model
 if [ -n "${UOS_VERSION:-}" ]; then
-  echo "${APP_MODEL}.0000000.${UOS_VERSION}.0000000.000000.0000" > /usr/lib/version
+  want="${APP_MODEL}.0000000.${UOS_VERSION}.0000000.000000.0000"
+  [ "$(cat /usr/lib/version 2>/dev/null || true)" = "$want" ] || echo "$want" > /usr/lib/version
 fi
 
 # Log and data directories that live on volumes or tmpfs and may start empty.
