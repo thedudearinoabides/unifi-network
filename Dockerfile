@@ -16,7 +16,7 @@
 
 FROM cgr.dev/chainguard/wolfi-base@sha256:f451ed0bb366a673c00f8c785c525714aee443096c7e2376b7b98aa0b74c88d7 AS fetch
 
-SHELL ["/bin/sh", "-eo", "pipefail", "-c"]
+SHELL ["/bin/ash", "-eo", "pipefail", "-c"]
 
 ARG UNIFI_DEB_FILE
 ARG UNIFI_DEB_SHA256
@@ -53,7 +53,7 @@ RUN set -eu; \
     test -f /tmp/root/usr/lib/unifi/lib/ace.jar; \
     mv /tmp/root/usr/lib/unifi /out/usr/lib/unifi; \
     u=/out/usr/lib/unifi; \
-    rm -rf "$u/bin" "$u/conf" "$u/data" "$u/logs" "$u/run"; \
+    rm -rf "${u:?}/bin" "${u:?}/conf" "${u:?}/data" "${u:?}/logs" "${u:?}/run"; \
     test -d "$u/lib/native/Linux/$arch"; \
     find "$u/lib/native/Linux" -mindepth 1 -maxdepth 1 ! -name "$arch" -exec rm -rf {} +; \
     n="$u/lib/native/jar"; \

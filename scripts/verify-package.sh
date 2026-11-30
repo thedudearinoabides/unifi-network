@@ -48,6 +48,6 @@ fi
   echo "Package checked against Ubiquiti's SHA-256 \`${sha256}\`; the image uses Java ${java_major}."
   echo
   echo '```'
-  echo "$depends" | sed 's/  */ /g'
+  tr -s ' ' <<<"$depends"
   echo '```'
 } >> "${GITHUB_STEP_SUMMARY:-/dev/stdout}"

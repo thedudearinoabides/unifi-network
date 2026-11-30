@@ -58,7 +58,8 @@ db.createUser({
 })
 EOJS
 EOF
-chmod 0755 "$initdir/init-mongo.sh"
+# mongod runs the init scripts as its own user (uid 999)
+chmod 0755 "$initdir" "$initdir/init-mongo.sh"
 
 docker rm -f "$name" "$db" >/dev/null 2>&1 || true
 docker network rm "$net" >/dev/null 2>&1 || true
@@ -143,7 +144,9 @@ procs="$(x "ps -o user,pid,args")"
 ids="$(x 'id')"
 sockets="$(x "netstat -lntu 2>/dev/null || (cat /proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6)")"
 caps="$(x "grep -E 'Cap(Inh|Prm|Eff|Bnd|Amb)|NoNewPrivs' /proc/1/status")"
+# shellcheck disable=SC2016
 java_version="$(x '"$JAVA_HOME/bin/java" -version 2>&1')"
+# shellcheck disable=SC2016
 writable="$(x 'for p in / /usr/lib/unifi /usr/lib/unifi/lib /etc /config /tmp; do if touch "$p/.probe" 2>/dev/null; then rm -f "$p/.probe"; echo "$p writable"; else echo "$p read-only"; fi; done')"
 config_tree="$(sudo find "$config" -maxdepth 2 | sed "s#^$config#/config#" | sort)"
 errors="$(sudo grep -hE 'ERROR|UnsatisfiedLinkError|Exception' "$config/logs/server.log" 2>/dev/null | head -60 || true)"
