@@ -29,7 +29,8 @@ The [build workflow](.github/workflows/build.yaml) runs daily (and on demand):
 6. Boots the image under systemd with the hardened runtime options below,
    waits for the web UI and the Network application, and checks that no
    unit failed and that sudo still works for UniFi's service accounts.
-7. Pushes each architecture by digest with an SPDX SBOM attestation.
+7. Pushes each architecture by digest with SLSA build provenance, an SPDX
+   SBOM and a vulnerability scan attestation.
 
 Each architecture builds on its own native GitHub runner (`ubuntu-24.04` and
 `ubuntu-24.04-arm`), with no QEMU emulation. Only when both pass is the
@@ -83,6 +84,11 @@ checking boot, service restarts, a clean `docker stop` and sudo.
 | UDP 161 (SNMP) listening | yes | no |
 | capabilities of PID 1 | Docker default plus NET_ADMIN (15) | 10 |
 | image layers | 13 | 1 |
+| compressed size (amd64 / arm64) | 740.3 / 725.9 MiB | 740.5 / 726.3 MiB |
+
+The size barely moves: almost all of it is Ubiquiti's applications and
+their databases, and the documentation removed is offset by the daily
+security updates.
 
 **Could not be done**, and why:
 
@@ -139,6 +145,14 @@ cosign verify ghcr.io/thedudearinoabides/unifi-os-server:latest \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
+Build provenance (SLSA, from this repository's workflow on `main`) can also
+be checked with the GitHub CLI:
+
+```sh
+gh attestation verify oci://ghcr.io/thedudearinoabides/unifi-os-server:latest \
+  --owner thedudearinoabides
+```
+
 ## Run
 
 ```yaml
@@ -184,7 +198,24 @@ Ports used: 443 (UI), 8080 (device inform), 3478/udp (STUN), 10003/udp
 The same with `docker run`:
 
 ```sh
-docker run -d --name unifi-os-server   --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw   --cap-drop ALL   --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER   --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --cap-add KILL   --cap-add NET_BIND_SERVICE --cap-add NET_RAW --cap-add NET_ADMIN   --pids-limit 4096   --tmpfs /run:exec --tmpfs /run/lock --tmpfs /tmp:exec   --tmpfs /var/lib/journal --tmpfs /var/opt/unifi/tmp:size=64m   -e UOS_SYSTEM_IP=192.0.2.11   -v "$PWD/data/persistent:/persistent" -v "$PWD/data/var-log:/var/log"   -v "$PWD/data/data:/data" -v "$PWD/data/srv:/srv"   -v "$PWD/data/unifi:/var/lib/unifi" -v "$PWD/data/mongodb:/var/lib/mongodb"   -v "$PWD/data/rabbitmq-ssl:/etc/rabbitmq/ssl"   -p 443:443 -p 8080:8080 -p 3478:3478/udp -p 10003:10003/udp   -p 8444:8444 -p 6789:6789 -p 5514:5514/udp   --restart unless-stopped   ghcr.io/thedudearinoabides/unifi-os-server:latest
+docker run -d --name unifi-os-server \
+  --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
+  --cap-drop ALL \
+  --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
+  --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --cap-add KILL \
+  --cap-add NET_BIND_SERVICE --cap-add NET_RAW --cap-add NET_ADMIN \
+  --pids-limit 4096 \
+  --tmpfs /run:exec --tmpfs /run/lock --tmpfs /tmp:exec \
+  --tmpfs /var/lib/journal --tmpfs /var/opt/unifi/tmp:size=64m \
+  -e UOS_SYSTEM_IP=192.0.2.11 \
+  -v "$PWD/data/persistent:/persistent" -v "$PWD/data/var-log:/var/log" \
+  -v "$PWD/data/data:/data" -v "$PWD/data/srv:/srv" \
+  -v "$PWD/data/unifi:/var/lib/unifi" -v "$PWD/data/mongodb:/var/lib/mongodb" \
+  -v "$PWD/data/rabbitmq-ssl:/etc/rabbitmq/ssl" \
+  -p 443:443 -p 8080:8080 -p 3478:3478/udp -p 10003:10003/udp \
+  -p 8444:8444 -p 6789:6789 -p 5514:5514/udp \
+  --restart unless-stopped \
+  ghcr.io/thedudearinoabides/unifi-os-server:latest
 ```
 
 Do not add `--security-opt no-new-privileges`, `--read-only` or `--user`;

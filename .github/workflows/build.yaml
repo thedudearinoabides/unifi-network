@@ -16,11 +16,11 @@ name: build-scan-publish
 #            Nothing is pushed.
 #   push     main only, in the protected "registry" environment: rebuilds the
 #            tested image from cache, checks it is identical to the tested
-#            one, pushes it by digest, and attaches SBOM and vulnerability
-#            attestations.
+#            one, pushes it by digest, and attaches build provenance, SBOM
+#            and vulnerability attestations.
 #   publish  main only, "registry" environment: creates the multi-arch
-#            manifest, tags <version>, <major>, latest, <version>-<date>, and
-#            signs it with Sigstore (keyless).
+#            manifest, tags <version>, <major>, latest, <version>-<date>,
+#            signs it with Sigstore (keyless) and attests its provenance.
 # A failed run leaves the previously published tags untouched.
 
 on:
@@ -326,6 +326,14 @@ jobs:
           sbom-path: tested/sbom.spdx.json
           push-to-registry: true
 
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
@@ -360,6 +368,7 @@ jobs:
       contents: read
       packages: write
       id-token: write
+      attestations: write
     env:
       IMAGE: ${{ needs.resolve.outputs.image }}
       VERSION: ${{ needs.resolve.outputs.version }}
@@ -400,6 +409,16 @@ jobs:
             echo "UniFi OS Server **${VERSION}** for linux/amd64 and linux/arm64, manifest \`${digest}\`"
             echo "Tags: \`${VERSION}\`, \`${MAJOR}\`, \`latest\`, \`${dated}\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # SLSA build provenance for the multi-arch manifest, so
+      # "gh attestation verify oci://<image>:<tag>" works on any tag.
+      - name: Attest build provenance (manifest)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
 
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
