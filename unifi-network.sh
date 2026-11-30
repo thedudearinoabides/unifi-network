@@ -11,7 +11,7 @@
 # Then Java runs under tini as PID 1. Nothing here needs root.
 #
 #   unifi-network              start the application
-#   unifi-network healthcheck  exit 0 when the application reports itself up
+#   unifi-network healthcheck  exit 0 when the inform port /status says "rc":"ok"
 set -eu
 
 DATA=/config/data
@@ -35,7 +35,7 @@ if [ "${1:-}" = healthcheck ]; then
   port="$(prop unifi.http.port)"
   number "$port" || port=8080
   status="$(wget -q -T 5 -O - "http://127.0.0.1:${port}/status" 2>/dev/null)" || exit 1
-  case "$status" in *'"rc":"ok"'*'"up":true'*|*'"up":true'*'"rc":"ok"'*) exit 0 ;; esac
+  case "$status" in *'"rc":"ok"'*) exit 0 ;; esac
   exit 1
 fi
 

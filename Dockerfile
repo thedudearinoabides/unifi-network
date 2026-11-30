@@ -118,7 +118,7 @@ WORKDIR /config
 EXPOSE 8443 8080 3478/udp 10001/udp 6789 8880 8843 1900/udp 5514/udp
 VOLUME ["/config"]
 
-# Healthy once the application reports itself up on the inform port.
+# Healthy once the inform port answers /status with "rc":"ok".
 HEALTHCHECK --interval=60s --timeout=10s --start-period=5m --retries=3 \
   CMD ["/usr/local/bin/unifi-network", "healthcheck"]
 

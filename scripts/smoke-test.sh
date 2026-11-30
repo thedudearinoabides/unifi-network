@@ -35,7 +35,7 @@ trap cleanup EXIT
 fail() {
   echo "$*" >&2
   docker logs --tail 200 "$name" >&2 2>&1 || true
-  sudo tail -n 100 "$config/logs/server.log" >&2 2>/dev/null || true
+  sudo grep -E '^\[' "$config/logs/server.log" 2>/dev/null | grep -v 'ULP manifest' | tail -n 80 >&2 || true
   exit 1
 }
 
@@ -99,14 +99,19 @@ start() {
 }
 
 wait_up() {
-  local deadline=$((SECONDS + 600)) begin=$SECONDS status=""
+  # Ready: the inform port answers "rc":"ok" and the HTTPS API reports the
+  # server up (the same check linuxserver uses: .meta.up on 8443/status).
+  local deadline=$((SECONDS + 600)) begin=$SECONDS status="" ui=""
   until status="$(curl -fsS --max-time 5 http://127.0.0.1:18080/status 2>/dev/null)" &&
-        grep -q '"rc":"ok"' <<<"$status" && grep -q '"up":true' <<<"$status"; do
+        grep -q '"rc":"ok"' <<<"$status" &&
+        ui="$(curl -fsSk --max-time 5 https://127.0.0.1:18443/status 2>/dev/null)" &&
+        grep -q '"up":true' <<<"$ui"; do
     docker inspect -f '{{.State.Running}}' "$name" | grep -q true || fail "container exited"
-    [ "$SECONDS" -lt "$deadline" ] || fail "/status did not report up within 10 minutes (last: ${status:-none})"
+    [ "$SECONDS" -lt "$deadline" ] || fail "not up within 10 minutes (8080: ${status:-none}; 8443: ${ui:-none})"
     sleep 5
   done
   echo "$status" > status.json
+  echo "$ui" > status-ui.json
   echo $((SECONDS - begin))
 }
 
@@ -177,7 +182,7 @@ grep -q 'first start' <<<"$restart_log" && fail "restart wrote system.properties
   echo "- setuid / setgid files: ${setuid_count}"
   echo "- image size (uncompressed): $((size_bytes / 1024 / 1024)) MiB"
   echo
-  echo "<details><summary>/status</summary>"; echo; echo '```'; cat status.json; echo; echo '```'; echo "</details>"
+  echo "<details><summary>/status (8080 and 8443)</summary>"; echo; echo '```'; cat status.json; echo; cat status-ui.json; echo; echo '```'; echo "</details>"
   echo "<details><summary>Running processes</summary>"; echo; echo '```'; echo "$procs"; echo '```'; echo "</details>"
   echo "<details><summary>Listening sockets</summary>"; echo; echo '```'; echo "$sockets"; echo '```'; echo "</details>"
   echo "<details><summary>setuid / setgid files</summary>"; echo; echo '```'; echo "${setuid:-none}"; echo '```'; echo "</details>"

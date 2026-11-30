@@ -58,8 +58,9 @@ pull request, daily, and on demand:
 5. Starts a MongoDB 7.0 container with linuxserver's `init-mongo.sh`, runs
    the image exactly as shown under [Run](#run) (read-only, no capabilities,
    `no-new-privileges`, `--user 1000:1000`, empty `/config`, `MONGO_*`
-   variables) and waits up to 10 minutes for `/status` to report
-   `"rc":"ok"` and `"up":true`. Then it stops the container, starts it again
+   variables) and waits up to 10 minutes until `/status` on the inform port
+   answers `"rc":"ok"` and `/status` on the HTTPS port reports `"up":true`
+   (the check linuxserver uses). Then it stops the container, starts it again
    **without** any `MONGO_*` variable, waits again, and checks that
    `system.properties` was reused unchanged. A runtime report (processes and
    their user, listening sockets, setuid files, capabilities, a write test of
@@ -229,8 +230,7 @@ services:
 
 The image has a healthcheck: `unifi-network healthcheck` asks
 `http://127.0.0.1:8080/status` (or the `unifi.http.port` set in
-`system.properties`) and is healthy when it reports `"rc":"ok"` and
-`"up":true`.
+`system.properties`) and is healthy when it answers `"rc":"ok"`.
 
 ### Ports
 
