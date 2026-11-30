@@ -45,7 +45,7 @@ COPY --chmod=0755 entrypoint.sh /usr/local/sbin/uos-entrypoint
 
 # Healthy once the UniFi OS web UI answers on the local HTTPS port.
 HEALTHCHECK --interval=60s --timeout=10s --start-period=10m --retries=3 \
-  CMD curl -fsk -o /dev/null https://127.0.0.1/ || exit 1
+  CMD ["curl", "-fsk", "-o", "/dev/null", "https://127.0.0.1/"]
 
 STOPSIGNAL SIGRTMIN+3
 ENTRYPOINT ["/usr/local/sbin/uos-entrypoint"]

@@ -252,6 +252,7 @@ jobs:
             trivy.txt
             trivy.sarif
             sbom.spdx.json
+            runtime-report.md
           if-no-files-found: ignore
           retention-days: 30
 

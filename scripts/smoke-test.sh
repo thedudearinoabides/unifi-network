@@ -7,7 +7,7 @@ set -euo pipefail
 
 image="$1"
 name="uos-smoke"
-report="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
+report="runtime-report.md"
 
 docker rm -f "$name" >/dev/null 2>&1 || true
 # shellcheck disable=SC2086
@@ -76,7 +76,8 @@ x() { docker exec "$name" sh -c "$1" 2>/dev/null || true; }
   echo "<details><summary>Disk use</summary>"; echo; echo '```'
   x "du -sh /usr /usr/share/doc /usr/share/man /usr/share/locale /usr/lib/unifi /usr/share/unifi-core /var/lib/apt/lists 2>/dev/null"
   echo '```'; echo "</details>"
-} >> "$report"
+} > "$report"
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then cat "$report" >> "$GITHUB_STEP_SUMMARY"; fi
 
 docker rm -f "$name" >/dev/null
 
