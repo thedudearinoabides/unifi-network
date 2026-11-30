@@ -89,8 +89,9 @@ ENV JAVA_HOME=/usr/lib/jvm/java-${JAVA_MAJOR}-openjdk \
 # Changes every CI run so the package layer is never served stale from the
 # build cache and new Wolfi security fixes land on every build. Runtime
 # packages: the headless Java runtime, the C++ runtime for Ubiquiti's
-# WebRTC library, libsodium (lazysodium loads the system copy first) and
-# tini as PID 1. Shell, wget and nc come from wolfi-base (busybox).
+# WebRTC library, libsodium (lazysodium loads the system copy first),
+# libsystemd (Ubiquiti's sd_notify library links it; without it the
+# application logs an error at every start) and tini as PID 1. Shell, wget and nc come from wolfi-base (busybox).
 ARG APK_REFRESH=manual
 RUN echo "apk refresh ${APK_REFRESH}" >/dev/null; \
     set -eu; \
@@ -100,6 +101,7 @@ RUN echo "apk refresh ${APK_REFRESH}" >/dev/null; \
       'libstdc++>=15' \
       'libgcc>=15' \
       'libsodium>=1.0.20' \
+      'libsystemd>=257' \
       'tini>=0.19'; \
     rm -rf /var/cache/apk/* /usr/share/man /usr/share/doc; \
     "${JAVA_HOME}/bin/java" -version; \

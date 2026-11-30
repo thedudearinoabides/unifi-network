@@ -123,10 +123,15 @@ echo "first start: up after ${first}s: $(cat status.json)"
 
 props="$config/data/system.properties"
 sudo test -f "$props" || fail "system.properties was not written"
-sudo grep -q "^db.mongo.uri=mongodb://unifi:${unifi_pass}@${db}:27017/unifi?tls=false&authSource=admin$" "$props" ||
-  fail "system.properties has unexpected database settings"
+# The application rewrites the file in Java properties format (":" and "="
+# escaped with a backslash), so compare the parsed values.
+propval() { sudo sed -n "s/^$1=//p" "$props" | sed 's/\\\(.\)/\1/g' | tail -n 1; }
+mongo_settings() { for k in db.mongo.uri statdb.mongo.uri unifi.db.name; do echo "$k=$(propval "$k")"; done; }
+[ "$(propval db.mongo.uri)" = "mongodb://unifi:${unifi_pass}@${db}:27017/unifi?tls=false&authSource=admin" ] ||
+  fail "system.properties has unexpected database settings: $(propval db.mongo.uri | sed 's/:[^:@]*@/:***@/')"
 sudo test -s "$config/data/keystore" || fail "no keystore was created"
-props_sum="$(sudo sha256sum "$props" | cut -d' ' -f1)"
+props_settings="$(mongo_settings)"
+props_keys="$(sudo grep -cE '^[a-z]' "$props" || true)"
 props_mode="$(sudo stat -c '%a %u:%g' "$props")"
 
 # HTTPS UI answers too.
@@ -154,7 +159,7 @@ java_version="$(x '"$JAVA_HOME/bin/java" -version 2>&1')"
 # shellcheck disable=SC2016
 writable="$(x 'for p in / /usr/lib/unifi /usr/lib/unifi/lib /etc /config /tmp; do if touch "$p/.probe" 2>/dev/null; then rm -f "$p/.probe"; echo "$p writable"; else echo "$p read-only"; fi; done')"
 config_tree="$(sudo find "$config" -maxdepth 2 | sed "s#^$config#/config#" | sort)"
-errors="$(sudo grep -hE 'ERROR|UnsatisfiedLinkError|Exception' "$config/logs/server.log" 2>/dev/null | head -60 || true)"
+errors="$(sudo grep -hE '^\[.*(ERROR|WARN)|UnsatisfiedLinkError|failed to load' "$config/logs/server.log" 2>/dev/null | grep -v 'ULP manifest' | sort -u | head -60 || true)"
 container_log="$(docker logs "$name" 2>&1 | tail -40)"
 
 # Restart: stop gracefully, start again without any MONGO_* variable. The
@@ -167,7 +172,7 @@ docker rm "$name" >/dev/null
 start
 second="$(wait_up)"
 echo "restart: up after ${second}s without MONGO_* variables"
-[ "$(sudo sha256sum "$props" | cut -d' ' -f1)" = "$props_sum" ] || fail "system.properties changed on restart"
+[ "$(mongo_settings)" = "$props_settings" ] || fail "database settings in system.properties changed on restart"
 restart_log="$(docker logs "$name" 2>&1 | grep -E '^unifi-network:' || true)"
 grep -q 'first start' <<<"$restart_log" && fail "restart wrote system.properties again"
 
@@ -176,8 +181,8 @@ grep -q 'first start' <<<"$restart_log" && fail "restart wrote system.properties
   echo
   echo "- run as: \`--user ${uid}:${gid} --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp\`, MongoDB \`${mongo_image%@*}\` on a private network"
   echo "- first start (empty \`/config\`): \`/status\` up after ${first}s; HTTPS UI \`/status\`: HTTP ${https_code}; healthcheck: ${health:-FAILED}"
-  echo "- \`system.properties\` written from \`MONGO_*\` (mode ${props_mode}), keystore created; databases: \`${mongo_dbs}\`"
-  echo "- stop: ${stop_secs}s, exit code ${exit_code}; restart without \`MONGO_*\`: up after ${second}s, \`system.properties\` unchanged"
+  echo "- \`system.properties\` written from \`MONGO_*\` (mode ${props_mode}, ${props_keys} settings after the application rewrote it), keystore created; databases: \`${mongo_dbs}\`"
+  echo "- stop: ${stop_secs}s, exit code ${exit_code}; restart without \`MONGO_*\`: up after ${second}s, database settings reused unchanged"
   echo "- process identity: \`${ids}\`"
   echo "- setuid / setgid files: ${setuid_count}"
   echo "- image size (uncompressed): $((size_bytes / 1024 / 1024)) MiB"
@@ -197,14 +202,14 @@ grep -q 'first start' <<<"$restart_log" && fail "restart wrote system.properties
   x "du -sh /usr/lib/unifi /usr/lib/unifi/lib /usr/lib/unifi/webapps /usr/lib/jvm /usr /lib /etc 2>/dev/null"
   echo '```'; echo "</details>"
   echo "<details><summary>Container log (first start)</summary>"; echo; echo '```'; echo "$container_log"; echo '```'; echo "</details>"
-  echo "<details><summary>Errors and exceptions in server.log</summary>"; echo; echo '```'; echo "${errors:-none}"; echo '```'; echo "</details>"
+  echo "<details><summary>Errors and warnings in server.log (ULP manifest retries omitted)</summary>"; echo; echo '```'; echo "${errors:-none}"; echo '```'; echo "</details>"
 } > "$report"
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then cat "$report" >> "$GITHUB_STEP_SUMMARY"; fi
 cat "$report"
 
 [ "$health" = ok ] || { echo "in-container healthcheck failed" >&2; exit 1; }
 [ "$setuid_count" -eq 0 ] || { echo "setuid/setgid files present" >&2; exit 1; }
-if grep -q UnsatisfiedLinkError <<<"$errors"; then
+if grep -qE 'UnsatisfiedLinkError|failed to load' <<<"$errors"; then
   echo "a native library failed to load" >&2
   exit 1
 fi
