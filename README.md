@@ -23,7 +23,8 @@ What makes it different from most UniFi Network images:
 - works with a read-only root filesystem, all capabilities dropped and
   `no-new-privileges`; only `/config` (and a `/tmp` tmpfs) are written to;
 - contains Wolfi's base (busybox, glibc), a headless Java runtime, the few
-  libraries Ubiquiti's native code needs, `tini`, and the application itself,
+  libraries Ubiquiti's native code needs, `tini`, OpenBSD `nc` (healthcheck)
+  and the application itself,
   nothing else; Ubiquiti's init scripts, sudoers rules, systemd unit and
   local MongoDB wiring are left out;
 - every build is checked against a real MongoDB 7.0, including a restart

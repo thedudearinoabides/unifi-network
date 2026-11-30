@@ -91,7 +91,9 @@ ENV JAVA_HOME=/usr/lib/jvm/java-${JAVA_MAJOR}-openjdk \
 # packages: the headless Java runtime, the C++ runtime for Ubiquiti's
 # WebRTC library, libsodium (lazysodium loads the system copy first),
 # libsystemd (Ubiquiti's sd_notify library links it; without it the
-# application logs an error at every start) and tini as PID 1. Shell, wget and nc come from wolfi-base (busybox).
+# application logs an error at every start), tini as PID 1, and OpenBSD
+# netcat for the healthcheck and the first-start wait for MongoDB (Wolfi's
+# busybox has neither wget nor nc). The shell is busybox from wolfi-base.
 ARG APK_REFRESH=manual
 RUN echo "apk refresh ${APK_REFRESH}" >/dev/null; \
     set -eu; \
@@ -102,7 +104,8 @@ RUN echo "apk refresh ${APK_REFRESH}" >/dev/null; \
       'libgcc>=15' \
       'libsodium>=1.0.20' \
       'libsystemd>=257' \
-      'tini>=0.19'; \
+      'tini>=0.19' \
+      'netcat-openbsd>=1.2'; \
     rm -rf /var/cache/apk/* /usr/share/man /usr/share/doc; \
     "${JAVA_HOME}/bin/java" -version; \
     command -v tini

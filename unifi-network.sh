@@ -34,7 +34,8 @@ number() {
 if [ "${1:-}" = healthcheck ]; then
   port="$(prop unifi.http.port)"
   number "$port" || port=8080
-  status="$(wget -q -T 5 -O - "http://127.0.0.1:${port}/status" 2>/dev/null)" || exit 1
+  status="$(printf 'GET /status HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' |
+    nc -N -w 5 127.0.0.1 "$port" 2>/dev/null)" || exit 1
   case "$status" in *'"rc":"ok"'*) exit 0 ;; esac
   exit 1
 fi
