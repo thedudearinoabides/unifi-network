@@ -50,7 +50,12 @@ RUN set -eu; \
 # setuid/setgid: every UniFi service is started by systemd as root and drops
 # to its own user itself, so these helpers are never needed. dbus system bus
 # activation goes through systemd here, so the dbus launch helper is unused.
-# sudo keeps its bit only if a sudoers rule exists for some account.
+# sudo keeps its bit: Ubiquiti's /etc/sudoers.d gives NOPASSWD rules for
+# specific commands to their service accounts (unifi-core, unifi, ulp-go,
+# uid, ucs-agent, ucs-update, unifi-directory), and their services call
+# sudo for backup/restore, updates, WireGuard and service restarts. For the
+# same reason the container cannot run with no-new-privileges. The check
+# below only strips sudo if a future release ships no such rules.
 RUN set -eu; \
     for f in /usr/bin/chsh /usr/bin/chfn /usr/bin/chage /usr/bin/expiry \
              /usr/bin/gpasswd /usr/bin/newgrp /usr/bin/passwd /bin/su \
@@ -103,5 +108,23 @@ ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
 HEALTHCHECK --interval=60s --timeout=10s --start-period=10m --retries=3 \
   CMD ["curl", "-fsk", "-o", "/dev/null", "https://127.0.0.1/"]
 
+# Runtime capabilities (README "Run"): start from --cap-drop ALL and add
+# only what was shown to be needed in CI boot and lifecycle tests:
+#   CHOWN, DAC_OVERRIDE, FOWNER  systemd, tmpfiles, the entrypoint and
+#        Postgres/MongoDB setup create and chown state, log and runtime
+#        directories owned by the service users; without them boot fails.
+#   SETUID, SETGID  systemd starts every service under its own user and
+#        group (User=/Group=), and sudo switches to root for the sudoers rules.
+#   SETPCAP  systemd sets each unit's capability bounding set before it
+#        drops privileges; without it units fail to start.
+#   KILL  systemd (root) signals services owned by other users on stop and
+#        restart; without it restarts fail ("Failed to kill main process")
+#        and ulp-go ends up failed.
+#   NET_BIND_SERVICE  nginx binds 80 and 443.
+#   NET_RAW  device discovery and ping/arping style probes.
+#   NET_ADMIN  UniFi OS manages routes, firewall rules and WireGuard
+#        interfaces (ip, route, wg in the sudoers rules).
+# AUDIT_WRITE and FSETID are not needed (sudo only logs that it cannot send
+# an audit message). USER is not set: systemd must be root PID 1.
 STOPSIGNAL SIGRTMIN+3
 ENTRYPOINT ["/usr/local/sbin/uos-entrypoint"]

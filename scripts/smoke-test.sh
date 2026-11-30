@@ -10,17 +10,17 @@ name="uos-smoke"
 report="runtime-report.md"
 
 # Hardened runtime, the same options the README documents: every capability
-# dropped except the ones systemd and UniFi OS use, no privilege escalation
-# through setuid files, and a process limit.
-caps=(CHOWN DAC_OVERRIDE FOWNER FSETID KILL SETGID SETUID SETPCAP
-      NET_BIND_SERVICE NET_RAW NET_ADMIN AUDIT_WRITE)
+# dropped except the ones systemd and UniFi OS use (reasons in the
+# Dockerfile), and a process limit. no-new-privileges is not used: UniFi's
+# services run sudo for rules in /etc/sudoers.d, which it would break.
+caps=(CHOWN DAC_OVERRIDE FOWNER KILL SETGID SETUID SETPCAP
+      NET_BIND_SERVICE NET_RAW NET_ADMIN)
 cap_args=(--cap-drop ALL)
 for c in "${caps[@]}"; do cap_args+=(--cap-add "$c"); done
 
 docker rm -f "$name" >/dev/null 2>&1 || true
 docker run -d --name "$name" \
   "${cap_args[@]}" \
-  --security-opt no-new-privileges \
   --pids-limit 4096 \
   --cgroupns=host \
   -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
@@ -62,13 +62,22 @@ sleep 30
 state="$(docker exec "$name" systemctl is-system-running 2>/dev/null || true)"
 failed="$(docker exec "$name" systemctl --failed --no-legend --plain 2>/dev/null || true)"
 
+# UniFi's services use sudo for the commands allowed in /etc/sudoers.d
+# (the Network app runs "sudo test" as the unifi user, for example).
+if docker exec -u unifi "$name" sudo -n /usr/bin/test -e / 2>/dev/null; then
+  sudo_ok=yes
+else
+  sudo_ok="no: $(docker exec -u unifi "$name" sudo -n /usr/bin/test -e / 2>&1 || true)"
+fi
+
 x() { docker exec "$name" sh -c "$1" 2>/dev/null || true; }
 {
   echo "### Runtime report ($(docker exec "$name" uname -m))"
   echo
   echo "- systemd state: \`${state}\`"
   echo "- web UI: HTTP ${code}; UniFi Network ready after ${network_at}s"
-  echo "- runtime: \`--cap-drop ALL --cap-add ${caps[*]}\`, \`no-new-privileges\`, \`--pids-limit 4096\`"
+  echo "- runtime: \`--cap-drop ALL --cap-add ${caps[*]}\`, \`--pids-limit 4096\`"
+  echo "- sudo for UniFi's service accounts works: ${sudo_ok}"
   echo
   echo "<details><summary>Failed units</summary>"; echo; echo '```'; echo "${failed:-none}"; echo '```'; echo "</details>"
   echo "<details><summary>Running services</summary>"; echo; echo '```'
@@ -103,6 +112,10 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then cat "$report" >> "$GITHUB_STEP_SUMMAR
 
 docker rm -f "$name" >/dev/null
 
+if [ "$sudo_ok" != yes ]; then
+  echo "sudo as the unifi user failed (${sudo_ok})" >&2
+  exit 1
+fi
 if [ "$state" != running ]; then
   echo "systemd is '${state}', not 'running'; failed units:" >&2
   echo "$failed" >&2

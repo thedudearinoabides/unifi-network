@@ -15,16 +15,20 @@ The [build workflow](.github/workflows/build.yaml) runs daily (and on demand):
    SHA-256 that the API publishes. The URL and version are validated first.
 3. Extracts the container image from the installer with binwalk. **The
    installer is never executed.**
-4. Builds a thin layer on top ([Dockerfile](Dockerfile)): pending Debian/Ubuntu
-   security updates from the distro's own repositories, masked gettys, and a
-   short [entrypoint](entrypoint.sh). Ubiquiti's software is not modified.
+4. Builds on top of it ([Dockerfile](Dockerfile)): pending Debian security
+   updates from Debian's own repositories, unused units masked, setuid bits
+   and documentation removed (see [Hardening](#hardening)), and a short
+   [entrypoint](entrypoint.sh); then flattens it all into one layer.
+   Ubiquiti's software is not modified.
 5. **Fails the run if Trivy finds any fixable vulnerability rated MEDIUM or
    higher outside Ubiquiti's own applications.** Ubiquiti's application
    files (listed in [.trivy-vendor-paths](.trivy-vendor-paths)) only change
    with a new UniFi OS Server release, so they do not block the build; they
    are still scanned, and every finding goes to the repository's Security tab
    and the run's report artifact.
-6. Boots the image under systemd and waits for the web UI.
+6. Boots the image under systemd with the hardened runtime options below,
+   waits for the web UI and the Network application, and checks that no
+   unit failed and that sudo still works for UniFi's service accounts.
 7. Pushes each architecture by digest with an SPDX SBOM attestation.
 
 Each architecture builds on its own native GitHub runner (`ubuntu-24.04` and
@@ -36,6 +40,66 @@ Builds are cached: the extracted base image is kept in the Actions cache under
 the installer's SHA-256 (so the installer is only downloaded when Ubiquiti
 ships a new one), and Buildx reuses layers through the GitHub Actions cache.
 The security-update layer is always rebuilt so new fixes land every day.
+
+## Hardening
+
+UniFi OS Server is a whole systemd system with about twenty services, so it
+cannot be turned into a minimal single-process container. What could be
+done without changing Ubiquiti's software:
+
+**In the image** ([Dockerfile](Dockerfile)):
+
+- Pending Debian security updates are applied from Debian's own
+  repositories on every build.
+- Units with no purpose in a container are masked: console and serial
+  gettys, the SNMP agent (it listened on UDP 161 and nothing in UniFi OS
+  uses it), smartmontools, pstore, e2scrub, fstrim and the unattended apt
+  timers (the image is rebuilt daily instead).
+- setuid/setgid bits are removed from everything except `sudo` (chsh, chfn,
+  chage, expiry, gpasswd, newgrp, passwd, su, mount, umount, ssh-agent,
+  crontab, ssh-keysign, unix_chkpwd, the dbus launch helper).
+- Documentation, man pages and non-English locales are removed (licence
+  files are kept).
+- Product metadata and the MongoDB unit alias are written at build time, so
+  the entrypoint barely touches the image at start.
+- Everything is flattened into one layer, so removed files are really gone
+  instead of hidden under a whiteout.
+
+**At runtime** (validated in CI on every build, see
+[smoke-test.sh](scripts/smoke-test.sh)): all capabilities dropped, then only
+`CHOWN DAC_OVERRIDE FOWNER SETUID SETGID SETPCAP KILL NET_BIND_SERVICE
+NET_RAW NET_ADMIN` added back (the Dockerfile says why each one is needed),
+a PID limit, and no host networking. `AUDIT_WRITE`, `FSETID`, `MKNOD`,
+`SETFCAP` and `SYS_CHROOT`, which Docker grants by default, are not needed
+(without `AUDIT_WRITE` sudo only logs that it cannot send an audit
+message). The capability set was
+found by booting the image with each capability removed in turn, then
+checking boot, service restarts, a clean `docker stop` and sudo.
+
+| | before | after |
+|---|---|---|
+| running services | 19 | 17 |
+| setuid/setgid files | 16 | 1 (`sudo`) |
+| UDP 161 (SNMP) listening | yes | no |
+| capabilities of PID 1 | Docker default plus NET_ADMIN (15) | 10 |
+| image layers | 13 | 1 |
+
+**Could not be done**, and why:
+
+- **Non-root `USER`.** systemd has to run as root PID 1; it then starts each
+  UniFi service under its own unprivileged account (unifi, mongodb,
+  postgres, rabbitmq, nginx, ...).
+- **Read-only root filesystem.** unifi-core rewrites files under
+  `/usr/share/unifi-core/app/node_modules` when it starts, the Postgres setup
+  creates `/etc/postgresql/14`, and systemd-logind keeps state under
+  `/var/lib`.
+- **no-new-privileges.** Ubiquiti's `/etc/sudoers.d` gives NOPASSWD rules
+  for specific commands to their service accounts (unifi-core, unifi,
+  ulp-go, uid, ucs-agent, ucs-update, unifi-directory), and their services
+  call sudo for backups and restores, updates, WireGuard and service
+  restarts. With no-new-privileges sudo fails with "effective uid is not 0",
+  which was seen in CI from the Network application. So `sudo` keeps its
+  setuid bit and the flag is not set.
 
 ## Known vulnerabilities
 
@@ -82,7 +146,18 @@ services:
   unifi-os-server:
     image: ghcr.io/thedudearinoabides/unifi-os-server:latest
     cgroup: host
-    cap_add: [NET_RAW, NET_ADMIN]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, SETPCAP, KILL,
+              NET_BIND_SERVICE, NET_RAW, NET_ADMIN]
+    pids_limit: 4096
+    ports:
+      - "443:443"
+      - "8080:8080"
+      - "3478:3478/udp"
+      - "10003:10003/udp"
+      - "8444:8444"
+      - "6789:6789"
+      - "5514:5514/udp"
     tmpfs:
       - /run:exec
       - /run/lock
@@ -105,6 +180,15 @@ services:
 
 Ports used: 443 (UI), 8080 (device inform), 3478/udp (STUN), 10003/udp
 (discovery), 8444, 6789 (speed test), 5514/udp (remote syslog).
+
+The same with `docker run`:
+
+```sh
+docker run -d --name unifi-os-server   --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw   --cap-drop ALL   --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER   --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --cap-add KILL   --cap-add NET_BIND_SERVICE --cap-add NET_RAW --cap-add NET_ADMIN   --pids-limit 4096   --tmpfs /run:exec --tmpfs /run/lock --tmpfs /tmp:exec   --tmpfs /var/lib/journal --tmpfs /var/opt/unifi/tmp:size=64m   -e UOS_SYSTEM_IP=192.0.2.11   -v "$PWD/data/persistent:/persistent" -v "$PWD/data/var-log:/var/log"   -v "$PWD/data/data:/data" -v "$PWD/data/srv:/srv"   -v "$PWD/data/unifi:/var/lib/unifi" -v "$PWD/data/mongodb:/var/lib/mongodb"   -v "$PWD/data/rabbitmq-ssl:/etc/rabbitmq/ssl"   -p 443:443 -p 8080:8080 -p 3478:3478/udp -p 10003:10003/udp   -p 8444:8444 -p 6789:6789 -p 5514:5514/udp   --restart unless-stopped   ghcr.io/thedudearinoabides/unifi-os-server:latest
+```
+
+Do not add `--security-opt no-new-privileges`, `--read-only` or `--user`;
+see [Hardening](#hardening) for why each breaks UniFi OS.
 
 ## Environment
 

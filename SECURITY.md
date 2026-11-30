@@ -28,3 +28,11 @@ Images are only built and pushed from `main`, by this repository's workflow,
 in a protected environment. Every image is signed with Sigstore (keyless) and
 carries an SBOM and a vulnerability attestation; see the README for
 `cosign verify` commands.
+
+## Runtime confinement
+
+The image is meant to run with all capabilities dropped except the ten
+listed in the README, a PID limit and no host networking. CI boots every
+build that way. The README's "Hardening" section lists what was changed
+in the image and what could not be done (non-root user, read-only root,
+no-new-privileges) and why.

@@ -5,6 +5,8 @@
 # root, which then starts every UniFi service under its own unprivileged user
 # (unifi, mongodb, postgres, rabbitmq, nginx, ...). A USER line would stop
 # systemd from booting. The container is instead confined at runtime: all
-# capabilities dropped except the few systemd needs, no-new-privileges,
-# a PID limit, and no access to the host network (see README "Run").
+# capabilities dropped except the few systemd and UniFi OS need, a PID
+# limit, and no access to the host network (see README "Hardening").
+# no-new-privileges cannot be used either: Ubiquiti's services rely on sudo
+# rules in /etc/sudoers.d, and sudo needs its setuid bit to honour them.
 DS-0002
