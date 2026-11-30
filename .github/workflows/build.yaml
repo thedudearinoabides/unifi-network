@@ -189,7 +189,7 @@ jobs:
           persist-credentials: false
 
       - name: Build
-        uses: ./.github/actions/build-image
+        uses: $/.github/actions/build-image
         with:
           arch: ${{ matrix.arch }}
           version: ${{ needs.resolve.outputs.version }}
@@ -264,7 +264,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [base, -CHOWN, -DAC_OVERRIDE, -FOWNER, -FSETID, -KILL, -SETGID, -SETUID, -SETPCAP, -NET_BIND_SERVICE, -NET_RAW, -NET_ADMIN, -AUDIT_WRITE, ro]
+        variant: [base, "-AUDIT_WRITE,FSETID", "-AUDIT_WRITE,FSETID,KILL", "-AUDIT_WRITE,FSETID+nonnp"]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -278,7 +278,7 @@ jobs:
           persist-credentials: false
 
       - name: Build
-        uses: ./.github/actions/build-image
+        uses: $/.github/actions/build-image
         with:
           arch: amd64
           version: ${{ needs.resolve.outputs.version }}
@@ -343,7 +343,7 @@ jobs:
       # Same inputs, build time and cache as the tested build.
       - name: Rebuild from cache and push by digest
         id: build
-        uses: ./.github/actions/build-image
+        uses: $/.github/actions/build-image
         with:
           arch: ${{ matrix.arch }}
           version: ${{ needs.resolve.outputs.version }}

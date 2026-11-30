@@ -13,12 +13,14 @@ name="uos-probe"
 caps=(CHOWN DAC_OVERRIDE FOWNER FSETID KILL SETGID SETUID SETPCAP
       NET_BIND_SERVICE NET_RAW NET_ADMIN AUDIT_WRITE)
 extra=()
-case "$variant" in
+nnp=(--security-opt no-new-privileges)
+if [[ "$variant" == *+nonnp ]]; then nnp=(); variant_caps="${variant%+nonnp}"; else variant_caps="$variant"; fi
+case "$variant_caps" in
   base) ;;
   -*)
-    drop="${variant#-}"
+    drop=",${variant_caps#-},"
     keep=()
-    for c in "${caps[@]}"; do [ "$c" = "$drop" ] || keep+=("$c"); done
+    for c in "${caps[@]}"; do [[ "$drop" == *",$c,"* ]] || keep+=("$c"); done
     caps=("${keep[@]}")
     ;;
   ro)
@@ -65,12 +67,37 @@ if [ "$result" = pass ] && { [ "$state" != running ] || [ -n "$failed" ]; }; the
   result=fail; why="systemd $state"
 fi
 
+# Lifecycle: restarting services (systemd signals processes owned by other
+# users) and a clean container stop.
+life=""
+# Ubiquiti's services call sudo for specific commands (see /etc/sudoers.d).
+sudo_res="$(docker exec -u unifi "$name" sudo -n /usr/bin/test -e / 2>&1 && echo works || true)"
+sudo_log="$(docker exec "$name" sh -c "journalctl -b --no-pager | grep -E 'sudo' | grep -iE 'effective uid|no new privileges|nosuid|unable|error' | sort | uniq -c | sort -rn | head -15" 2>/dev/null || true)"
+if [ "$result" = pass ]; then
+  t0=$SECONDS
+  if docker exec "$name" timeout 180 systemctl restart unifi.service nginx.service postgresql@14-main.service; then
+    until docker exec "$name" curl -fs http://127.0.0.1:8080/status 2>/dev/null | grep -q '"rc":"ok"'; do
+      if [ $((SECONDS - t0)) -ge 300 ]; then result=fail; why="Network app not back after restart"; break; fi
+      sleep 5
+    done
+    life="restart ok in $((SECONDS - t0))s"
+  else
+    result=fail; why="systemctl restart failed"
+  fi
+  failed2="$(docker exec "$name" systemctl --failed --no-legend --plain 2>/dev/null || true)"
+  [ -z "$failed2" ] || { result=fail; why="failed after restart: $failed2"; }
+fi
+
 {
   echo "### probe ${variant}: **${result}** ${why} (${SECONDS}s)"
   echo '```'
   echo "caps: ${caps[*]} extra: ${extra[*]:-}"
   echo "state: $state"
   echo "failed: ${failed:-none}"
+  echo "nnp: ${nnp[*]:-off}"
+  echo "sudo as unifi: ${sudo_res:-no output}"
+  echo "sudo errors in journal:"
+  echo "${sudo_log:-none}"
   echo '```'
   if [ "$result" = fail ]; then
     echo '<details><summary>diagnostics</summary>'; echo; echo '```'
@@ -94,6 +121,18 @@ fi
 } > "probe-${variant}.md"
 if [ "$variant" = base ] || [ "$variant" = ro ]; then
   docker diff "$name" 2>/dev/null | grep -vE '^. /(run|tmp|proc|sys|dev)(/|$)' | head -300 > "diff-${variant}.txt" || true
+fi
+if docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null | grep -q true; then
+  t0=$SECONDS
+  docker stop -t 120 "$name" >/dev/null
+  stop_s=$((SECONDS - t0))
+  ec="$(docker inspect -f '{{.State.ExitCode}}' "$name")"
+  echo "- lifecycle: ${life:-not run}; docker stop took ${stop_s}s, exit code ${ec}" >> "probe-${variant}.md"
+  if [ "$stop_s" -ge 100 ]; then
+    result=fail
+    { echo '```'; docker logs --tail 40 "$name" 2>&1; echo '```'; } >> "probe-${variant}.md"
+    echo "- **fail: stop hit the timeout**" >> "probe-${variant}.md"
+  fi
 fi
 cat "probe-${variant}.md"
 [ -n "${GITHUB_STEP_SUMMARY:-}" ] && cat "probe-${variant}.md" >> "$GITHUB_STEP_SUMMARY"
