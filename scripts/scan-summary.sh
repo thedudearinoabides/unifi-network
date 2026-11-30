@@ -22,7 +22,7 @@ jq -r --arg re "^(${regex})" --arg platform "$platform" '
   "",
   "| | Critical | High | Medium | Low | Fix available |",
   "|---|---:|---:|---:|---:|---:|",
-  ( ["Ubiquiti applications (reported, do not block)", true],
+  ( ["Ubiquiti'"'"'s files (reported, do not block)", true],
     ["OS packages and this repo'"'"'s layer (block when fixable)", false]
     | . as [$label, $isv]
     | "| \($label) | \(n(.vendor == $isv and .sev == "CRITICAL")) | \(n(.vendor == $isv and .sev == "HIGH")) | \(n(.vendor == $isv and .sev == "MEDIUM")) | \(n(.vendor == $isv and .sev == "LOW")) | \(n(.vendor == $isv and .fixed and (.sev == "CRITICAL" or .sev == "HIGH" or .sev == "MEDIUM"))) |" ),

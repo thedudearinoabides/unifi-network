@@ -2,25 +2,28 @@ name: build-scan-publish
 
 # Runs on every push (any branch), every pull request, daily, and on demand.
 #
-#   resolve  asks Ubiquiti's firmware API for the newest UniFi OS Server
-#            release for every platform and checks they are the same version.
-#            On the daily schedule, if that version is already published,
-#            nothing is built: the published image is rescanned instead.
+#   resolve  asks Ubiquiti's firmware API for the newest UniFi Network
+#            application release (one Debian package for all architectures),
+#            downloads it and checks it against Ubiquiti's SHA-256 and the
+#            Java version the image installs. On the daily schedule, if that
+#            version is already published, nothing is built: the published
+#            image is rescanned instead.
 #   rescan   (daily, no new release) scans the published image again with the
 #            latest vulnerability database; same report and gate as a build.
 #   test     every push and pull request: one job per architecture on a native
-#            runner (no QEMU). Verifies and extracts Ubiquiti's installer
-#            (never executed), builds this repo's layer, scans everything,
-#            fails on fixable MEDIUM/HIGH/CRITICAL vulnerabilities outside
-#            Ubiquiti's own applications, and boots the image to its web UI.
-#            Nothing is pushed.
+#            runner (no QEMU). Builds the image (package checksum verified in
+#            the build), scans everything, fails on fixable MEDIUM/HIGH/CRITICAL
+#            vulnerabilities outside Ubiquiti's own files, and runs the image
+#            with the hardened options against a real MongoDB 7.0 until the
+#            application is up, then restarts it. Nothing is pushed.
 #   push     main only, in the protected "registry" environment: rebuilds the
 #            tested image from cache, checks it is identical to the tested
 #            one, pushes it by digest, and attaches build provenance, SBOM
 #            and vulnerability attestations.
 #   publish  main only, "registry" environment: creates the multi-arch
-#            manifest, tags <version>, <major>, latest, <version>-<date>,
-#            signs it with Sigstore (keyless) and attests its provenance.
+#            manifest, tags <version>, <major>.<minor>, <major>, latest,
+#            <version>-<date>, signs it with Sigstore (keyless) and attests
+#            its provenance.
 # A failed run leaves the previously published tags untouched.
 
 on:
@@ -46,13 +49,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
-      version: ${{ steps.x64.outputs.version }}
-      major: ${{ steps.x64.outputs.major }}
+      version: ${{ steps.release.outputs.version }}
+      full: ${{ steps.release.outputs.full }}
+      major: ${{ steps.release.outputs.major }}
+      minor: ${{ steps.release.outputs.minor }}
+      file: ${{ steps.release.outputs.file }}
+      sha256: ${{ steps.release.outputs.sha256 }}
       image: ${{ steps.name.outputs.image }}
-      url_amd64: ${{ steps.x64.outputs.url }}
-      sha256_amd64: ${{ steps.x64.outputs.sha256 }}
-      url_arm64: ${{ steps.arm64.outputs.url }}
-      sha256_arm64: ${{ steps.arm64.outputs.sha256 }}
       build: ${{ steps.need.outputs.build }}
       publish: ${{ steps.need.outputs.publish }}
       epoch: ${{ steps.need.outputs.epoch }}
@@ -66,23 +69,16 @@ jobs:
         id: name
         run: echo "image=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
 
-      - name: Latest release (linux-x64)
-        id: x64
-        run: bash scripts/resolve-release.sh linux-x64
+      - name: Latest UniFi Network release
+        id: release
+        run: bash scripts/resolve-release.sh
 
-      - name: Latest release (linux-arm64)
-        id: arm64
-        run: bash scripts/resolve-release.sh linux-arm64
-
-      - name: Both architectures are the same release
+      - name: Download package and verify it
         env:
-          V1: ${{ steps.x64.outputs.version }}
-          V2: ${{ steps.arm64.outputs.version }}
-        run: |
-          if [ "$V1" != "$V2" ]; then
-            echo "linux-x64 is $V1 but linux-arm64 is $V2; waiting until Ubiquiti publishes both" >&2
-            exit 1
-          fi
+          URL: ${{ steps.release.outputs.url }}
+          SHA256: ${{ steps.release.outputs.sha256 }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: bash scripts/verify-package.sh "$URL" "$SHA256" "$VERSION"
 
       - name: Build and publish needed?
         id: need
@@ -90,14 +86,14 @@ jobs:
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
           IMAGE: ${{ steps.name.outputs.image }}
-          VERSION: ${{ steps.x64.outputs.version }}
+          VERSION: ${{ steps.release.outputs.version }}
         run: |
           if [ "$EVENT" != "schedule" ]; then
             build=true;  why="triggered by $EVENT"
           elif docker buildx imagetools inspect "${IMAGE}:${VERSION}" >/dev/null 2>&1; then
             build=false; why="${VERSION} is already published; rescanning it instead"
           else
-            build=true;  why="new UniFi OS Server release ${VERSION}"
+            build=true;  why="new UniFi Network release ${VERSION}"
           fi
           publish=false
           if [ "$build" = true ] && [ "$REF" = refs/heads/main ] && [ "$EVENT" != pull_request ]; then
@@ -108,7 +104,7 @@ jobs:
             echo "publish=$publish"
             echo "epoch=$(date -u +%s)"
           } >> "$GITHUB_OUTPUT"
-          echo "Build: **$build** ($why). Publish to the registry: **$publish** (main only)." >> "$GITHUB_STEP_SUMMARY"
+          echo "UniFi Network **${VERSION}**. Build: **$build** ($why). Publish to the registry: **$publish** (main only)." >> "$GITHUB_STEP_SUMMARY"
 
   rescan:
     needs: resolve
@@ -137,7 +133,7 @@ jobs:
           version: v0.76.2
           cache: true
 
-      - name: Vulnerability report (everything, including Ubiquiti's apps)
+      - name: Vulnerability report (everything, including Ubiquiti's files)
         run: bash scripts/scan.sh report "$REF" "$PLATFORM" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload SARIF
@@ -147,7 +143,7 @@ jobs:
           sarif_file: trivy.sarif
           category: trivy-image-${{ matrix.arch }}
 
-      - name: Scan gate (fail on fixable MEDIUM or higher outside Ubiquiti's apps)
+      - name: Scan gate (fail on fixable MEDIUM or higher outside Ubiquiti's files)
         run: bash scripts/scan.sh gate "$REF" "$PLATFORM"
 
       - name: Keep scan report
@@ -165,7 +161,7 @@ jobs:
   test:
     needs: resolve
     if: needs.resolve.outputs.build == 'true'
-    timeout-minutes: 90
+    timeout-minutes: 45
     strategy:
       fail-fast: true
       matrix:
@@ -193,8 +189,9 @@ jobs:
         with:
           arch: ${{ matrix.arch }}
           version: ${{ needs.resolve.outputs.version }}
-          url: ${{ matrix.arch == 'amd64' && needs.resolve.outputs.url_amd64 || needs.resolve.outputs.url_arm64 }}
-          sha256: ${{ matrix.arch == 'amd64' && needs.resolve.outputs.sha256_amd64 || needs.resolve.outputs.sha256_arm64 }}
+          full-version: ${{ needs.resolve.outputs.full }}
+          file: ${{ needs.resolve.outputs.file }}
+          sha256: ${{ needs.resolve.outputs.sha256 }}
           source-date-epoch: ${{ needs.resolve.outputs.epoch }}
           cache-write: "true"
 
@@ -204,11 +201,11 @@ jobs:
           version: v0.76.2
           cache: true
 
-      # Full scan of everything in the image, Ubiquiti's applications
-      # included, so users can see exactly what they are running: run
-      # summary, Security tab, artifacts and (on main) a signed attestation.
-      - name: Vulnerability report (everything, including Ubiquiti's apps)
-        run: bash scripts/scan.sh report "uos:${VERSION}" "$PLATFORM" >> "$GITHUB_STEP_SUMMARY"
+      # Full scan of everything in the image, Ubiquiti's files included, so
+      # users can see exactly what they are running: run summary, Security
+      # tab, artifacts and (on main) a signed attestation.
+      - name: Vulnerability report (everything, including Ubiquiti's files)
+        run: bash scripts/scan.sh report "unifi-network:${VERSION}" "$PLATFORM" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload SARIF
         if: always() && hashFiles('trivy.sarif') != '' && env.SAME_REPO == 'true'
@@ -218,21 +215,21 @@ jobs:
           category: trivy-image-${{ matrix.arch }}
 
       # Blocks only on findings we can fix: a fix must exist, and the
-      # component must not be one of Ubiquiti's own applications
+      # component must not be one of Ubiquiti's own files
       # (.trivy-vendor-paths). Those are still in the report above.
-      - name: Scan gate (fail on fixable MEDIUM or higher outside Ubiquiti's apps)
-        run: bash scripts/scan.sh gate "uos:${VERSION}" "$PLATFORM"
+      - name: Scan gate (fail on fixable MEDIUM or higher outside Ubiquiti's files)
+        run: bash scripts/scan.sh gate "unifi-network:${VERSION}" "$PLATFORM"
 
-      - name: Smoke test (boots under systemd, web UI answers)
-        run: bash scripts/smoke-test.sh "uos:${VERSION}"
+      - name: Smoke test (hardened runtime, real MongoDB 7.0, restart)
+        run: bash scripts/smoke-test.sh "unifi-network:${VERSION}"
 
       - name: SBOM
-        run: trivy image --image-src docker --format spdx-json --output sbom.spdx.json "uos:${VERSION}"
+        run: trivy image --image-src docker --format spdx-json --output sbom.spdx.json "unifi-network:${VERSION}"
 
       - name: Record tested image
         run: |
           mkdir -p tested
-          docker image inspect --format '{{.Id}}' "uos:${VERSION}" > tested/image-id
+          docker image inspect --format '{{.Id}}' "unifi-network:${VERSION}" > tested/image-id
           cp vuln.cosign.json sbom.spdx.json tested/
 
       - name: Upload tested image record
@@ -260,7 +257,7 @@ jobs:
     needs: [resolve, test]
     if: needs.resolve.outputs.publish == 'true'
     environment: registry
-    timeout-minutes: 60
+    timeout-minutes: 30
     strategy:
       fail-fast: true
       matrix:
@@ -303,8 +300,9 @@ jobs:
         with:
           arch: ${{ matrix.arch }}
           version: ${{ needs.resolve.outputs.version }}
-          url: ${{ matrix.arch == 'amd64' && needs.resolve.outputs.url_amd64 || needs.resolve.outputs.url_arm64 }}
-          sha256: ${{ matrix.arch == 'amd64' && needs.resolve.outputs.sha256_amd64 || needs.resolve.outputs.sha256_arm64 }}
+          full-version: ${{ needs.resolve.outputs.full }}
+          file: ${{ needs.resolve.outputs.file }}
+          sha256: ${{ needs.resolve.outputs.sha256 }}
           source-date-epoch: ${{ needs.resolve.outputs.epoch }}
           image: ${{ needs.resolve.outputs.image }}
           push: "true"
@@ -372,7 +370,9 @@ jobs:
     env:
       IMAGE: ${{ needs.resolve.outputs.image }}
       VERSION: ${{ needs.resolve.outputs.version }}
+      FULL: ${{ needs.resolve.outputs.full }}
       MAJOR: ${{ needs.resolve.outputs.major }}
+      MINOR: ${{ needs.resolve.outputs.minor }}
     steps:
       - name: Download digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -400,14 +400,15 @@ jobs:
           for f in "$RUNNER_TEMP"/digests/*; do srcs+=("${IMAGE}@$(cat "$f")"); done
           [ "${#srcs[@]}" -eq 2 ] || { echo "expected 2 architecture digests, got ${#srcs[@]}" >&2; exit 1; }
           docker buildx imagetools create \
-            -t "${IMAGE}:${VERSION}" -t "${IMAGE}:${MAJOR}" -t "${IMAGE}:latest" -t "${IMAGE}:${dated}" \
+            -t "${IMAGE}:${VERSION}" -t "${IMAGE}:${MINOR}" -t "${IMAGE}:${MAJOR}" \
+            -t "${IMAGE}:latest" -t "${IMAGE}:${dated}" \
             "${srcs[@]}"
           digest="$(docker buildx imagetools inspect "${IMAGE}:${VERSION}" --format '{{json .Manifest}}' | jq -r .digest)"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           {
             echo "### Published ${IMAGE}"
-            echo "UniFi OS Server **${VERSION}** for linux/amd64 and linux/arm64, manifest \`${digest}\`"
-            echo "Tags: \`${VERSION}\`, \`${MAJOR}\`, \`latest\`, \`${dated}\`"
+            echo "UniFi Network **${FULL}** for linux/amd64 and linux/arm64, manifest \`${digest}\`"
+            echo "Tags: \`${VERSION}\`, \`${MINOR}\`, \`${MAJOR}\`, \`latest\`, \`${dated}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       # SLSA build provenance for the multi-arch manifest, so

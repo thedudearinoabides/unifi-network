@@ -1,17 +1,20 @@
-name: Build UniFi OS Server image
+name: Build UniFi Network image
 description: >
-  Restores or extracts Ubiquiti's base image (installer verified, never
-  executed) and builds this repo's layer for one architecture. With
-  push=false the image is loaded locally as uos:<version>; with push=true it
-  is pushed by digest. Both use the same inputs and cache, so they produce
-  the same image.
+  Builds the image for one architecture. Ubiquiti's Debian package is
+  downloaded inside the build and checked against the SHA-256 Ubiquiti
+  publishes for it. With push=false the image is loaded locally as
+  unifi-network:<version>; with push=true it is pushed by digest. Both use
+  the same inputs and cache, so they produce the same image.
 
 inputs:
   arch:
     required: true
   version:
     required: true
-  url:
+  full-version:
+    required: true
+  file:
+    description: package file name on fw-download.ubnt.com
     required: true
   sha256:
     required: true
@@ -33,39 +36,6 @@ outputs:
 runs:
   using: composite
   steps:
-    # Only changes when Ubiquiti ships a new installer, so it is cached under
-    # the installer's SHA-256 and daily runs skip download and extraction.
-    - name: Restore extracted base image
-      id: basecache
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: ${{ runner.temp }}/uos-base-oci
-        key: uos-base-oci-${{ inputs.arch }}-${{ inputs.sha256 }}
-
-    - name: Install extraction tools
-      if: steps.basecache.outputs.cache-hit != 'true'
-      shell: bash
-      run: |
-        sudo apt-get update -qq
-        sudo apt-get install -y -qq binwalk skopeo jq
-
-    - name: Download installer and verify SHA-256
-      if: steps.basecache.outputs.cache-hit != 'true'
-      shell: bash
-      env:
-        URL: ${{ inputs.url }}
-        SHA256: ${{ inputs.sha256 }}
-      run: |
-        curl -fL --retry 5 --retry-delay 10 -o "$RUNNER_TEMP/installer.bin" "$URL"
-        echo "${SHA256}  $RUNNER_TEMP/installer.bin" | sha256sum -c -
-
-    - name: Extract base image (installer is not executed)
-      if: steps.basecache.outputs.cache-hit != 'true'
-      shell: bash
-      run: |
-        bash "$GITHUB_WORKSPACE/scripts/extract-image.sh" "$RUNNER_TEMP/installer.bin" "$RUNNER_TEMP/uos-base-oci"
-        rm -f "$RUNNER_TEMP/installer.bin"
-
     - name: Set up Buildx
       uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -77,23 +47,25 @@ runs:
       with:
         context: .
         platforms: linux/${{ inputs.arch }}
-        build-contexts: |
-          uosbase:extracted=oci-layout://${{ runner.temp }}/uos-base-oci:base
         build-args: |
-          BASE=uosbase:extracted
-          UOS_VERSION=${{ inputs.version }}
-          APT_REFRESH=${{ github.run_id }}
+          UNIFI_VERSION=${{ inputs.version }}
+          UNIFI_VERSION_FULL=${{ inputs.full-version }}
+          UNIFI_DEB_FILE=${{ inputs.file }}
+          UNIFI_DEB_SHA256=${{ inputs.sha256 }}
+          APK_REFRESH=${{ github.run_id }}
         labels: |
-          org.opencontainers.image.title=UniFi OS Server
+          org.opencontainers.image.title=UniFi Network application
+          org.opencontainers.image.description=Hardened, minimal UniFi Network application (standalone controller) on Wolfi
           org.opencontainers.image.version=${{ inputs.version }}
           org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
           org.opencontainers.image.revision=${{ github.sha }}
-          com.ui.installer.sha256=${{ inputs.sha256 }}
-        tags: uos:${{ inputs.version }}
+          com.ui.unifi.version=${{ inputs.full-version }}
+          com.ui.unifi.deb.sha256=${{ inputs.sha256 }}
+        tags: unifi-network:${{ inputs.version }}
         load: true
         provenance: false
-        cache-from: type=gha,scope=uos-${{ inputs.arch }}
-        cache-to: ${{ inputs.cache-write == 'true' && format('type=gha,mode=max,scope=uos-{0}', inputs.arch) || '' }}
+        cache-from: type=gha,scope=unifi-network-${{ inputs.arch }}
+        cache-to: ${{ inputs.cache-write == 'true' && format('type=gha,mode=max,scope=unifi-network-{0}', inputs.arch) || '' }}
 
     - name: Build (push by digest)
       id: push
@@ -104,18 +76,20 @@ runs:
       with:
         context: .
         platforms: linux/${{ inputs.arch }}
-        build-contexts: |
-          uosbase:extracted=oci-layout://${{ runner.temp }}/uos-base-oci:base
         build-args: |
-          BASE=uosbase:extracted
-          UOS_VERSION=${{ inputs.version }}
-          APT_REFRESH=${{ github.run_id }}
+          UNIFI_VERSION=${{ inputs.version }}
+          UNIFI_VERSION_FULL=${{ inputs.full-version }}
+          UNIFI_DEB_FILE=${{ inputs.file }}
+          UNIFI_DEB_SHA256=${{ inputs.sha256 }}
+          APK_REFRESH=${{ github.run_id }}
         labels: |
-          org.opencontainers.image.title=UniFi OS Server
+          org.opencontainers.image.title=UniFi Network application
+          org.opencontainers.image.description=Hardened, minimal UniFi Network application (standalone controller) on Wolfi
           org.opencontainers.image.version=${{ inputs.version }}
           org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
           org.opencontainers.image.revision=${{ github.sha }}
-          com.ui.installer.sha256=${{ inputs.sha256 }}
+          com.ui.unifi.version=${{ inputs.full-version }}
+          com.ui.unifi.deb.sha256=${{ inputs.sha256 }}
         outputs: type=image,name=${{ inputs.image }},push-by-digest=true,name-canonical=true,push=true
         provenance: false
-        cache-from: type=gha,scope=uos-${{ inputs.arch }}
+        cache-from: type=gha,scope=unifi-network-${{ inputs.arch }}

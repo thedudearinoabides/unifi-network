@@ -1,130 +1,125 @@
-# UniFi OS Server, repackaged for Docker from Ubiquiti's official installer.
+# UniFi Network application (the standalone controller) on Wolfi, minimal
+# and hardened.
 #
-# BASE is the image extracted (unchanged) from the installer that CI downloads
-# from fw-download.ubnt.com and verifies against Ubiquiti's published SHA-256.
-# On top of it this file only:
-#   1. applies pending Debian security updates from Debian's own repositories
-#      (Ubiquiti's apt sources are left out, so UniFi app versions never
-#      change here),
-#   2. hardens the system without touching UniFi's own services: masks units
-#      that have no purpose in a container, removes setuid/setgid bits that
-#      nothing in UniFi OS uses, and drops documentation and extra locales,
-#   3. adds a small, reviewed entrypoint,
-#   4. flattens everything into one layer, so removed files really leave the
-#      image instead of hiding in a lower layer.
-ARG BASE=uosbase:extracted
-FROM ${BASE} AS hardened
+# The fetch stage downloads Ubiquiti's official Debian package from
+# fw-download.ubnt.com and BuildKit checks it against the SHA-256 Ubiquiti
+# publishes in its firmware API (CI passes file name and checksum as build
+# args). The package is unpacked, never installed: no maintainer scripts run.
+#
+# Why Wolfi and not Alpine: the application ships native libraries built
+# against glibc (WebRTC for remote access, the systemd notifier, and the JNA,
+# Snappy and libsodium binaries inside its jars). They do not load on musl.
+#
+# MongoDB is not in the image; the application connects to an external one.
+# The image runs as any non-root UID/GID (--user) with a read-only root
+# filesystem; only /config and /tmp are written to.
 
-# Changes every CI run so the security-update layer is never served stale
-# from the build cache; the base image layers above it still are.
-ARG APT_REFRESH=manual
-RUN echo "apt refresh ${APT_REFRESH}" >/dev/null; \
+FROM cgr.dev/chainguard/wolfi-base@sha256:f451ed0bb366a673c00f8c785c525714aee443096c7e2376b7b98aa0b74c88d7 AS fetch
+
+SHELL ["/bin/sh", "-eo", "pipefail", "-c"]
+
+ARG UNIFI_DEB_FILE
+ARG UNIFI_DEB_SHA256
+ARG TARGETARCH
+
+ADD --checksum=sha256:${UNIFI_DEB_SHA256} https://fw-download.ubnt.com/data/unifi-controller/${UNIFI_DEB_FILE} /tmp/unifi.deb
+
+# Kept from the package: /usr/lib/unifi (ace.jar, libraries, web UI, device
+# database) and the native libraries for this architecture only. Dropped:
+# init scripts, systemd unit, sudoers rules, logrotate and PAM files, the
+# helper scripts (all for a host install with a local MongoDB) and conf/
+# (the package's own postinst deletes it).
+#
+# The JNA, SQLite and Snappy native libraries are taken out of their jars
+# here, so the application loads them from the image instead of unpacking
+# them to /tmp at run time (a tmpfs /tmp is mounted noexec by default).
+#
+# data, logs and run are links, as in linuxserver's image: data and logs to
+# /config, run (PID file, Tomcat work directory) to /tmp.
+RUN set -eu; \
+    apk add --no-cache 'binutils>=2.40' 'xz>=5.4' 'unzip>=6.0'; \
+    case "${TARGETARCH}" in \
+      amd64) arch=x86_64;  jna=linux-x86-64 ;; \
+      arm64) arch=aarch64; jna=linux-aarch64 ;; \
+      *) echo "unsupported architecture ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    mkdir -p /tmp/deb /tmp/root /out/usr/lib /out/config; \
+    data="$(ar t /tmp/unifi.deb | grep -E '^data\.tar\.(xz|gz)$')"; \
+    ar x --output=/tmp/deb /tmp/unifi.deb "$data"; \
+    case "$data" in \
+      *.xz) xz -dc "/tmp/deb/$data" | tar -xf - -C /tmp/root ;; \
+      *.gz) tar -xzf "/tmp/deb/$data" -C /tmp/root ;; \
+    esac; \
+    test -f /tmp/root/usr/lib/unifi/lib/ace.jar; \
+    mv /tmp/root/usr/lib/unifi /out/usr/lib/unifi; \
+    u=/out/usr/lib/unifi; \
+    rm -rf "$u/bin" "$u/conf" "$u/data" "$u/logs" "$u/run"; \
+    test -d "$u/lib/native/Linux/$arch"; \
+    find "$u/lib/native/Linux" -mindepth 1 -maxdepth 1 ! -name "$arch" -exec rm -rf {} +; \
+    n="$u/lib/native/jar"; \
+    mkdir -p "$n"; \
+    for spec in "jna-*.jar:com/sun/jna/${jna}/libjnidispatch.so" \
+                "sqlite-jdbc-*.jar:org/sqlite/native/Linux/${arch}/libsqlitejdbc.so" \
+                "snappy-java-*.jar:org/xerial/snappy/native/Linux/${arch}/libsnappyjava.so"; do \
+      jars="$(find "$u/lib/local" -maxdepth 1 -name "${spec%%:*}")"; \
+      [ "$(echo "$jars" | grep -c .)" -eq 1 ] || { echo "expected one ${spec%%:*}, found: $jars" >&2; exit 1; }; \
+      unzip -q -j -o "$jars" "${spec#*:}" -d "$n"; \
+      test -s "$n/${spec##*/}"; \
+    done; \
+    chown -R 0:0 /out/usr; \
+    chmod -R u=rwX,go=rX /out/usr; \
+    ln -s /config/data "$u/data"; \
+    ln -s /config/logs "$u/logs"; \
+    ln -s /tmp/unifi "$u/run"; \
+    chown 65532:65532 /out/config; \
+    chmod 0750 /out/config
+
+FROM cgr.dev/chainguard/wolfi-base@sha256:f451ed0bb366a673c00f8c785c525714aee443096c7e2376b7b98aa0b74c88d7
+
+# The Java major version the UniFi package depends on (its control file);
+# CI refuses to build when the two disagree (scripts/verify-package.sh).
+ARG JAVA_MAJOR=25
+ARG UNIFI_VERSION
+ARG UNIFI_VERSION_FULL
+ENV JAVA_HOME=/usr/lib/jvm/java-${JAVA_MAJOR}-openjdk \
+    HOME=/config \
+    UNIFI_VERSION=${UNIFI_VERSION} \
+    UNIFI_VERSION_FULL=${UNIFI_VERSION_FULL}
+
+# Changes every CI run so the package layer is never served stale from the
+# build cache and new Wolfi security fixes land on every build. Runtime
+# packages: the headless Java runtime, the C++ runtime for Ubiquiti's
+# WebRTC library, libsodium (lazysodium loads the system copy first) and
+# tini as PID 1. Shell, wget and nc come from wolfi-base (busybox).
+ARG APK_REFRESH=manual
+RUN echo "apk refresh ${APK_REFRESH}" >/dev/null; \
     set -eu; \
-    mkdir -p /tmp/apt-sources; \
-    for f in /etc/apt/sources.list.d/*; do \
-      [ -e "$f" ] || continue; \
-      if ! grep -qE 'deb\.debian\.org|security\.debian\.org' "$f"; then \
-        mv "$f" /tmp/apt-sources/; \
-      fi; \
-    done; \
-    apt-get update; \
-    DEBIAN_FRONTEND=noninteractive apt-get -y \
-      -o Dpkg::Options::=--force-confold -o Dpkg::Options::=--force-confdef \
-      --no-install-recommends upgrade; \
-    mv /tmp/apt-sources/* /etc/apt/sources.list.d/ 2>/dev/null || true; \
-    rmdir /tmp/apt-sources; \
-    apt-get clean; \
-    rm -rf /var/lib/apt/lists/* /var/cache/apt/*.bin
+    apk upgrade --no-cache; \
+    apk add --no-cache \
+      "openjdk-${JAVA_MAJOR}-jre-headless~${JAVA_MAJOR}" \
+      'libstdc++>=15' \
+      'libgcc>=15' \
+      'libsodium>=1.0.20' \
+      'tini>=0.19'; \
+    rm -rf /var/cache/apk/* /usr/share/man /usr/share/doc; \
+    "${JAVA_HOME}/bin/java" -version; \
+    command -v tini
 
-# Units with no purpose in a container: console gettys (no TTY), SNMP agent
-# (listens on UDP 161, unused by UniFi OS), disk maintenance (no block
-# devices), and unattended apt runs (the image is rebuilt instead).
-RUN set -eu; \
-    for u in getty@.service serial-getty@.service console-getty.service getty.target \
-             snmpd.service smartmontools.service systemd-pstore.service \
-             e2scrub_reap.service e2scrub_all.timer fstrim.timer \
-             apt-daily.timer apt-daily-upgrade.timer; do \
-      ln -sf /dev/null "/etc/systemd/system/$u"; \
-    done
+COPY --from=fetch /out/ /
+COPY --chmod=0755 unifi-network.sh /usr/local/bin/unifi-network
 
-# setuid/setgid: every UniFi service is started by systemd as root and drops
-# to its own user itself, so these helpers are never needed. dbus system bus
-# activation goes through systemd here, so the dbus launch helper is unused.
-# sudo keeps its bit: Ubiquiti's /etc/sudoers.d gives NOPASSWD rules for
-# specific commands to their service accounts (unifi-core, unifi, ulp-go,
-# uid, ucs-agent, ucs-update, unifi-directory), and their services call
-# sudo for backup/restore, updates, WireGuard and service restarts. For the
-# same reason the container cannot run with no-new-privileges. The check
-# below only strips sudo if a future release ships no such rules.
-RUN set -eu; \
-    for f in /usr/bin/chsh /usr/bin/chfn /usr/bin/chage /usr/bin/expiry \
-             /usr/bin/gpasswd /usr/bin/newgrp /usr/bin/passwd /bin/su \
-             /bin/mount /bin/umount /usr/bin/ssh-agent /usr/bin/crontab \
-             /usr/lib/openssh/ssh-keysign /sbin/unix_chkpwd \
-             /usr/lib/dbus-1.0/dbus-daemon-launch-helper; do \
-      if [ -e "$f" ]; then chmod u-s,g-s "$f"; fi; \
-    done; \
-    if grep -rhsqvE '^[[:space:]]*(#|$|Defaults)' /etc/sudoers /etc/sudoers.d/; then \
-      echo "sudoers rules present: keeping sudo setuid"; \
-    else \
-      chmod u-s,g-s /usr/bin/sudo; \
-    fi; \
-    echo "remaining setuid/setgid:"; find / -xdev -perm /6000 -type f
+USER 65532:65532
+WORKDIR /config
 
-# Documentation (licence files are kept), man pages and non-English locales.
-RUN set -eu; \
-    find /usr/share/doc -type f ! -name copyright -delete; \
-    find /usr/share/doc -type d -empty -delete; \
-    rm -rf /usr/share/man/* /usr/share/info/* /usr/share/lintian /usr/share/linda; \
-    find /usr/share/locale -mindepth 1 -maxdepth 1 -type d ! -name 'en' ! -name 'en_US' -exec rm -rf {} +; \
-    rm -rf /var/cache/debconf/*-old /var/lib/dpkg/*-old
+# 8443 web UI and API, 8080 device inform, 3478/udp STUN, 10001/udp device
+# discovery, 6789 mobile speed test, 8880/8843 guest portal (HTTP/HTTPS),
+# 1900/udp L2 discovery ("Make controller discoverable on L2 network"),
+# 5514/udp remote syslog from devices.
+EXPOSE 8443 8080 3478/udp 10001/udp 6789 8880 8843 1900/udp 5514/udp
+VOLUME ["/config"]
 
-# Product metadata and the MongoDB unit alias UniFi OS expects, written at
-# build time so the entrypoint does not need to modify the image at start.
-ARG UOS_VERSION
-RUN set -eu; \
-    [ -s /usr/lib/app_model ] || echo UOSSERVER > /usr/lib/app_model; \
-    if [ -n "${UOS_VERSION:-}" ]; then \
-      echo "UOSSERVER.0000000.${UOS_VERSION}.0000000.000000.0000" > /usr/lib/version; \
-    fi; \
-    if [ -f /lib/systemd/system/mongodb.service ]; then \
-      ln -sfn /lib/systemd/system/mongodb.service /etc/systemd/system/unifi-mongodb.service; \
-    fi
+# Healthy once the application reports itself up on the inform port.
+HEALTHCHECK --interval=60s --timeout=10s --start-period=5m --retries=3 \
+  CMD ["/usr/local/bin/unifi-network", "healthcheck"]
 
-COPY --chmod=0755 entrypoint.sh /usr/local/sbin/uos-entrypoint
-
-# One layer, so files removed above are really gone instead of hidden under
-# a whiteout. Copying the whole filesystem is the point here (DL3067).
-FROM scratch
-# hadolint ignore=DL3067
-COPY --from=hardened / /
-
-ARG UOS_VERSION
-ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    container=docker \
-    UOS_VERSION=${UOS_VERSION}
-
-# Healthy once the UniFi OS web UI answers on the local HTTPS port.
-HEALTHCHECK --interval=60s --timeout=10s --start-period=10m --retries=3 \
-  CMD ["curl", "-fsk", "-o", "/dev/null", "https://127.0.0.1/"]
-
-# Runtime capabilities (README "Run"): start from --cap-drop ALL and add
-# only what was shown to be needed in CI boot and lifecycle tests:
-#   CHOWN, DAC_OVERRIDE, FOWNER  systemd, tmpfiles, the entrypoint and
-#        Postgres/MongoDB setup create and chown state, log and runtime
-#        directories owned by the service users; without them boot fails.
-#   SETUID, SETGID  systemd starts every service under its own user and
-#        group (User=/Group=), and sudo switches to root for the sudoers rules.
-#   SETPCAP  systemd sets each unit's capability bounding set before it
-#        drops privileges; without it units fail to start.
-#   KILL  systemd (root) signals services owned by other users on stop and
-#        restart; without it restarts fail ("Failed to kill main process")
-#        and ulp-go ends up failed.
-#   NET_BIND_SERVICE  nginx binds 80 and 443.
-#   NET_RAW  device discovery and ping/arping style probes.
-#   NET_ADMIN  UniFi OS manages routes, firewall rules and WireGuard
-#        interfaces (ip, route, wg in the sudoers rules).
-# AUDIT_WRITE and FSETID are not needed (sudo only logs that it cannot send
-# an audit message). USER is not set: systemd must be root PID 1.
-STOPSIGNAL SIGRTMIN+3
-ENTRYPOINT ["/usr/local/sbin/uos-entrypoint"]
+ENTRYPOINT ["/usr/local/bin/unifi-network"]
