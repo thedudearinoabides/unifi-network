@@ -1,229 +1,314 @@
-# UniFi OS Server for Docker
+# UniFi Network application, hardened and minimal
 
-A multi-arch (linux/amd64, linux/arm64) Docker image of Ubiquiti's UniFi OS
-Server, built every day on native runners (no emulation) from Ubiquiti's
-official installer, vulnerability-scanned, and published to GHCR. Not
-affiliated with or supported by Ubiquiti.
+A small multi-arch (linux/amd64, linux/arm64) container image of Ubiquiti's
+**UniFi Network application** (the standalone controller, without UniFi OS),
+built on native runners (no emulation) from Ubiquiti's official Debian
+package, vulnerability-scanned, signed, and published to GHCR as
+`ghcr.io/thedudearinoabides/unifi-network`.
+
+It is a drop-in replacement for
+[linuxserver/unifi-network-application](https://github.com/linuxserver/docker-unifi-network-application):
+same `/config` layout, same `MONGO_*` and `MEM_*` variables, same ports.
+MongoDB is not in the image; run it separately (for example `mongo:7.0`),
+as with the linuxserver image.
+
+This is an independent build. It is not affiliated with or supported by
+Ubiquiti or linuxserver.io.
+
+What makes it different from most UniFi Network images:
+
+- runs as a non-root user by default (UID/GID 65532) and with any UID/GID you
+  pass with `--user`; there is no `PUID`/`PGID`, no `chown` at start, and
+  nothing that needs root;
+- works with a read-only root filesystem, all capabilities dropped and
+  `no-new-privileges`; only `/config` (and a `/tmp` tmpfs) are written to;
+- contains Wolfi's base (busybox, glibc), a headless Java runtime, the few
+  libraries Ubiquiti's native code needs, `tini`, OpenBSD `nc` (healthcheck)
+  and the application itself,
+  nothing else; Ubiquiti's init scripts, sudoers rules, systemd unit and
+  local MongoDB wiring are left out;
+- every build is checked against a real MongoDB 7.0, including a restart
+  that must reuse the settings written on first start.
 
 ## How the image is made
 
-The [build workflow](.github/workflows/build.yaml) runs daily (and on demand):
+The [build workflow](.github/workflows/build.yaml) runs on every push and
+pull request, daily, and on demand:
 
-1. Asks Ubiquiti's firmware API (`fw-update.ubnt.com`) for the newest
-   `unifi-os-server` release on the `release` channel.
-2. Downloads the installer from `fw-download.ubnt.com` and checks it against the
-   SHA-256 that the API publishes. The URL and version are validated first.
-3. Extracts the container image from the installer with binwalk. **The
-   installer is never executed.**
-4. Builds on top of it ([Dockerfile](Dockerfile)): pending Debian security
-   updates from Debian's own repositories, unused units masked, setuid bits
-   and documentation removed (see [Hardening](#hardening)), and a short
-   [entrypoint](entrypoint.sh); then flattens it all into one layer.
-   Ubiquiti's software is not modified.
-5. **Fails the run if Trivy finds any fixable vulnerability rated MEDIUM or
-   higher outside Ubiquiti's own applications.** Ubiquiti's application
-   files (listed in [.trivy-vendor-paths](.trivy-vendor-paths)) only change
-   with a new UniFi OS Server release, so they do not block the build; they
-   are still scanned, and every finding goes to the repository's Security tab
-   and the run's report artifact.
-6. Boots the image under systemd with the hardened runtime options below,
-   waits for the web UI and the Network application, and checks that no
-   unit failed and that sudo still works for UniFi's service accounts.
-7. Pushes each architecture by digest with SLSA build provenance, an SPDX
-   SBOM and a vulnerability scan attestation.
+1. Asks Ubiquiti's firmware API (`fw-update.ubnt.com`, product
+   `unifi-controller`, platform `debian`, channel `release`) for the newest
+   release. Version, download URL (must be on `fw-download.ubnt.com`) and
+   SHA-256 are validated before use.
+2. Downloads the package and checks it against that SHA-256, and checks its
+   control file: the version must match, and the Java version it depends on
+   must be the one the image installs (`ARG JAVA_MAJOR` in the
+   [Dockerfile](Dockerfile)). A new Java requirement stops the build until the
+   Dockerfile is updated.
+3. Builds the [Dockerfile](Dockerfile): BuildKit downloads the package again
+   and refuses it unless it matches the same SHA-256 (`ADD --checksum`). The
+   package is unpacked, never installed, so none of its maintainer scripts
+   run. The base is `cgr.dev/chainguard/wolfi-base` pinned by digest, with
+   every pending Wolfi update applied.
+4. **Fails the run if Trivy finds any fixable vulnerability rated MEDIUM or
+   higher outside Ubiquiti's own files.** Ubiquiti's files (`/usr/lib/unifi`,
+   listed in [.trivy-vendor-paths](.trivy-vendor-paths)) only change with a
+   new UniFi Network release, so they do not block the build; they are still
+   scanned, and every finding goes to the run summary, the Security tab and
+   the report artifact. The Java runtime and everything else from Wolfi do
+   block.
+5. Starts a MongoDB 7.0 container with linuxserver's `init-mongo.sh`, runs
+   the image exactly as shown under [Run](#run) (read-only, no capabilities,
+   `no-new-privileges`, `--user 1000:1000`, empty `/config`, `MONGO_*`
+   variables) and waits up to 10 minutes until `/status` on the inform port
+   answers `"rc":"ok"` and `/status` on the HTTPS port reports `"up":true`
+   (the check linuxserver uses). Then it stops the container, starts it again
+   **without** any `MONGO_*` variable, waits again, and checks that
+   `system.properties` was reused unchanged. A runtime report (processes and
+   their user, listening sockets, setuid files, capabilities, a write test of
+   the root filesystem, image size) goes to the run summary and artifact.
+6. On `main` only, in a protected environment: pushes each architecture by
+   digest with SLSA build provenance, an SPDX SBOM attestation and a signed
+   vulnerability attestation, then creates the multi-arch manifest, tags it,
+   and signs it with Sigstore (keyless, tied to this repository's workflow).
 
 Each architecture builds on its own native GitHub runner (`ubuntu-24.04` and
-`ubuntu-24.04-arm`), with no QEMU emulation. Only when both pass is the
-multi-arch manifest tagged and signed with Sigstore (keyless, tied to this
-repository's workflow). A failed run never touches the tags already published.
+`ubuntu-24.04-arm`). A failed run never touches the tags already published.
+On the daily schedule, if the newest UniFi Network version is already
+published, the published image is rescanned with the latest vulnerability
+data instead of being rebuilt.
 
-Builds are cached: the extracted base image is kept in the Actions cache under
-the installer's SHA-256 (so the installer is only downloaded when Ubiquiti
-ships a new one), and Buildx reuses layers through the GitHub Actions cache.
-The security-update layer is always rebuilt so new fixes land every day.
+### Why Wolfi and not Alpine
 
-## Hardening
+The application is Java, but it ships native libraries built against glibc:
+Ubiquiti's own WebRTC library (remote access) and systemd notifier in
+`lib/native`, and the JNA, Snappy and libsodium binaries inside its jars.
+Only the SQLite driver has a musl build. On Alpine these fail to load, so
+the image uses Wolfi (glibc) with Wolfi's OpenJDK headless runtime.
 
-UniFi OS Server is a whole systemd system with about twenty services, so it
-cannot be turned into a minimal single-process container. What could be
-done without changing Ubiquiti's software:
-
-**In the image** ([Dockerfile](Dockerfile)):
-
-- Pending Debian security updates are applied from Debian's own
-  repositories on every build.
-- Units with no purpose in a container are masked: console and serial
-  gettys, the SNMP agent (it listened on UDP 161 and nothing in UniFi OS
-  uses it), smartmontools, pstore, e2scrub, fstrim and the unattended apt
-  timers (the image is rebuilt daily instead).
-- setuid/setgid bits are removed from everything except `sudo` (chsh, chfn,
-  chage, expiry, gpasswd, newgrp, passwd, su, mount, umount, ssh-agent,
-  crontab, ssh-keysign, unix_chkpwd, the dbus launch helper).
-- Documentation, man pages and non-English locales are removed (licence
-  files are kept).
-- Product metadata and the MongoDB unit alias are written at build time, so
-  the entrypoint barely touches the image at start.
-- Everything is flattened into one layer, so removed files are really gone
-  instead of hidden under a whiteout.
-
-**At runtime** (validated in CI on every build, see
-[smoke-test.sh](scripts/smoke-test.sh)): all capabilities dropped, then only
-`CHOWN DAC_OVERRIDE FOWNER SETUID SETGID SETPCAP KILL NET_BIND_SERVICE
-NET_RAW NET_ADMIN` added back (the Dockerfile says why each one is needed),
-a PID limit, and no host networking. `AUDIT_WRITE`, `FSETID`, `MKNOD`,
-`SETFCAP` and `SYS_CHROOT`, which Docker grants by default, are not needed
-(without `AUDIT_WRITE` sudo only logs that it cannot send an audit
-message). The capability set was
-found by booting the image with each capability removed in turn, then
-checking boot, service restarts, a clean `docker stop` and sudo.
-
-| | before | after |
-|---|---|---|
-| running services | 19 | 17 |
-| setuid/setgid files | 16 | 1 (`sudo`) |
-| UDP 161 (SNMP) listening | yes | no |
-| capabilities of PID 1 | Docker default plus NET_ADMIN (15) | 10 |
-| image layers | 13 | 1 |
-| compressed size (amd64 / arm64) | 740.3 / 725.9 MiB | 740.5 / 726.3 MiB |
-
-The size barely moves: almost all of it is Ubiquiti's applications and
-their databases, and the documentation removed is offset by the daily
-security updates.
-
-**Could not be done**, and why:
-
-- **Non-root `USER`.** systemd has to run as root PID 1; it then starts each
-  UniFi service under its own unprivileged account (unifi, mongodb,
-  postgres, rabbitmq, nginx, ...).
-- **Read-only root filesystem.** unifi-core rewrites files under
-  `/usr/share/unifi-core/app/node_modules` when it starts, the Postgres setup
-  creates `/etc/postgresql/14`, and systemd-logind keeps state under
-  `/var/lib`.
-- **no-new-privileges.** Ubiquiti's `/etc/sudoers.d` gives NOPASSWD rules
-  for specific commands to their service accounts (unifi-core, unifi,
-  ulp-go, uid, ucs-agent, ucs-update, unifi-directory), and their services
-  call sudo for backups and restores, updates, WireGuard and service
-  restarts. With no-new-privileges sudo fails with "effective uid is not 0",
-  which was seen in CI from the Network application. So `sudo` keeps its
-  setuid bit and the flag is not set.
-
-## Known vulnerabilities
-
-Every image is scanned in full, including Ubiquiti's own applications, and the
-results are published so you can decide for yourself:
-
-- each run's summary has a table of findings by severity, split into
-  Ubiquiti's applications and everything else;
-- the repository's **Security** tab lists every finding;
-- every published image carries a signed vulnerability attestation:
-
-  ```sh
-  cosign verify-attestation --type vuln \
-    --certificate-identity-regexp '^https://github.com/thedudearinoabides/unifi-os-server/' \
-    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-    ghcr.io/thedudearinoabides/unifi-os-server:latest | jq -r .payload | base64 -d | jq .predicate
-  ```
-
-Findings in Ubiquiti's applications (for example the libraries bundled in the
-UniFi Network application) can only be fixed by Ubiquiti, so they are reported
-but do not block a release. Fixable findings anywhere else do.
+The JNA, SQLite and Snappy libraries are unpacked from their jars at build
+time and the application is pointed at them, and libsodium comes from Wolfi.
+Otherwise Java would unpack them into `/tmp` at every start and load them
+from there, which fails on a `--tmpfs /tmp` (Docker mounts it `noexec`).
 
 ## Tags
 
 | Tag | Meaning |
 |---|---|
-| `latest` | newest UniFi OS Server release, rebuilt daily |
-| `<major>` e.g. `5` | newest release in that major version |
-| `<version>` e.g. `5.1.42` | that release, rebuilt daily with distro security updates |
-| `<version>-<yyyymmdd>` | immutable daily build, for pinning and rollback |
+| `latest` | newest UniFi Network release |
+| `<major>` e.g. `10` | newest release in that major version |
+| `<major>.<minor>` e.g. `10.6` | newest release in that minor version |
+| `<version>` e.g. `10.6.109` | that release, rebuilt with Wolfi updates |
+| `<version>-<yyyymmdd>` | immutable build of that day, for pinning and rollback |
+
+Ubiquiti's full version string (for example `10.6.109+atag-10.6.109-36013`)
+is in the image label `com.ui.unifi.version` and the `UNIFI_VERSION_FULL`
+environment variable.
 
 ## Verify before running
 
+The image signature:
+
 ```sh
-cosign verify ghcr.io/thedudearinoabides/unifi-os-server:latest \
-  --certificate-identity-regexp '^https://github.com/thedudearinoabides/unifi-os-server/\.github/workflows/build\.yaml@refs/heads/main$' \
+cosign verify ghcr.io/thedudearinoabides/unifi-network:latest \
+  --certificate-identity-regexp '^https://github.com/thedudearinoabides/unifi-network/\.github/workflows/build\.yaml@refs/heads/main$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
-Build provenance (SLSA, from this repository's workflow on `main`) can also
-be checked with the GitHub CLI:
+Build provenance (SLSA, from this repository's workflow on `main`), with the
+GitHub CLI:
 
 ```sh
-gh attestation verify oci://ghcr.io/thedudearinoabides/unifi-os-server:latest \
+gh attestation verify oci://ghcr.io/thedudearinoabides/unifi-network:latest \
   --owner thedudearinoabides
 ```
 
+The SBOM attestation (per architecture image):
+
+```sh
+gh attestation verify oci://ghcr.io/thedudearinoabides/unifi-network:latest \
+  --owner thedudearinoabides --predicate-type https://spdx.dev/Document/v2.3
+```
+
+## Known vulnerabilities
+
+Every image is scanned in full, including Ubiquiti's own files, and the
+results are published so you can decide for yourself:
+
+- each run's summary has a table of findings by severity, split into
+  Ubiquiti's files and everything else;
+- the repository's **Security** tab lists every finding;
+- every published image carries a signed vulnerability attestation:
+
+  ```sh
+  cosign verify-attestation --type vuln \
+    --certificate-identity-regexp '^https://github.com/thedudearinoabides/unifi-network/' \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+    ghcr.io/thedudearinoabides/unifi-network:latest | jq -r .payload | base64 -d | jq .predicate
+  ```
+
+Findings in Ubiquiti's files (mostly the third-party Java libraries bundled
+in the package, such as Tomcat, Spring, Jackson or the AWS SDK) can only be
+fixed by a new UniFi Network release, so they are reported but do not block a
+build. Fixable findings anywhere else, including the Java runtime, do.
+
 ## Run
+
+```sh
+docker run -d --name unifi-network \
+  --user 99:100 \
+  --read-only \
+  --cap-drop ALL \
+  --security-opt no-new-privileges \
+  --tmpfs /tmp \
+  -e MONGO_HOST=unifi-db \
+  -e MONGO_PORT=27017 \
+  -e MONGO_USER=unifi \
+  -e MONGO_PASS=change-me \
+  -e MONGO_DBNAME=unifi \
+  -e MONGO_AUTHSOURCE=admin \
+  -e MEM_LIMIT=1024 \
+  -e MEM_STARTUP=1024 \
+  -p 8443:8443 -p 8080:8080 -p 3478:3478/udp -p 10001:10001/udp \
+  -p 6789:6789 -p 8880:8880 -p 8843:8843 \
+  -v /path/to/unifi/config:/config \
+  --restart unless-stopped \
+  ghcr.io/thedudearinoabides/unifi-network:latest
+```
+
+The `/config` directory on the host must be writable by the UID/GID given
+with `--user`. The container must be able to reach MongoDB (`unifi-db` here,
+for example on the same Docker network).
+
+The same with Compose, including MongoDB set up the way linuxserver
+documents it (`init-mongo.sh` from their README creates the `unifi` user on
+the first start of an empty database):
 
 ```yaml
 services:
-  unifi-os-server:
-    image: ghcr.io/thedudearinoabides/unifi-os-server:latest
-    cgroup: host
+  unifi-network:
+    image: ghcr.io/thedudearinoabides/unifi-network:latest
+    user: "99:100"
+    read_only: true
     cap_drop: [ALL]
-    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, SETPCAP, KILL,
-              NET_BIND_SERVICE, NET_RAW, NET_ADMIN]
-    pids_limit: 4096
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp]
+    environment:
+      MONGO_HOST: unifi-db
+      MONGO_PORT: "27017"
+      MONGO_USER: unifi
+      MONGO_PASS: change-me
+      MONGO_DBNAME: unifi
+      MONGO_AUTHSOURCE: admin
+      MEM_LIMIT: "1024"
+      MEM_STARTUP: "1024"
     ports:
-      - "443:443"
+      - "8443:8443"
       - "8080:8080"
       - "3478:3478/udp"
-      - "10003:10003/udp"
-      - "8444:8444"
+      - "10001:10001/udp"
       - "6789:6789"
-      - "5514:5514/udp"
-    tmpfs:
-      - /run:exec
-      - /run/lock
-      - /tmp:exec
-      - /var/lib/journal
-      - /var/opt/unifi/tmp:size=64m
-    environment:
-      UOS_SYSTEM_IP: 192.0.2.11   # address devices use to reach this server
+      - "8880:8880"
+      - "8843:8843"
     volumes:
-      - /sys/fs/cgroup:/sys/fs/cgroup:rw
-      - ./data/persistent:/persistent
-      - ./data/var-log:/var/log
-      - ./data/data:/data
-      - ./data/srv:/srv
-      - ./data/unifi:/var/lib/unifi
-      - ./data/mongodb:/var/lib/mongodb
-      - ./data/rabbitmq-ssl:/etc/rabbitmq/ssl
+      - /path/to/unifi/config:/config
+    depends_on: [unifi-db]
+    restart: unless-stopped
+
+  unifi-db:
+    image: mongo:7.0
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: root
+      MONGO_INITDB_ROOT_PASSWORD: change-me-too
+      MONGO_USER: unifi
+      MONGO_PASS: change-me
+      MONGO_DBNAME: unifi
+      MONGO_AUTHSOURCE: admin
+    volumes:
+      - /path/to/unifi/db:/data/db
+      - /path/to/init-mongo.sh:/docker-entrypoint-initdb.d/init-mongo.sh:ro
     restart: unless-stopped
 ```
 
-Ports used: 443 (UI), 8080 (device inform), 3478/udp (STUN), 10003/udp
-(discovery), 8444, 6789 (speed test), 5514/udp (remote syslog).
+The image has a healthcheck: `unifi-network healthcheck` asks
+`http://127.0.0.1:8080/status` (or the `unifi.http.port` set in
+`system.properties`) and is healthy when it answers `"rc":"ok"`.
 
-The same with `docker run`:
+### Ports
+
+| Port | Use |
+|---|---|
+| 8443 | web UI and API (HTTPS) |
+| 8080 | device inform (devices must reach this one) |
+| 3478/udp | STUN |
+| 10001/udp | device discovery |
+| 6789 | mobile speed test |
+| 8880, 8843 | guest portal redirect (HTTP, HTTPS) |
+| 1900/udp | optional: "Make controller discoverable on L2 network" |
+| 5514/udp | optional: remote syslog from devices |
+
+As with any UniFi Network container, set **Inform Host** (Settings, System,
+Advanced) to an address devices can reach, or adopt with
+`set-inform http://<host>:8080/inform`.
+
+### Environment
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MONGO_HOST` | none | MongoDB host; required on first start |
+| `MONGO_PORT` | `27017` | MongoDB port |
+| `MONGO_USER`, `MONGO_PASS` | none | MongoDB user and password (characters such as `@ : / ?` must be URL-encoded, as with linuxserver) |
+| `MONGO_DBNAME` | `unifi` | database name; `<name>_stat` is used for statistics |
+| `MONGO_AUTHSOURCE` | none | authentication database, for example `admin` |
+| `MONGO_TLS` | `false` | `true` to connect to MongoDB with TLS |
+| `MEM_LIMIT` | `1024` | Java maximum heap in MiB (`-Xmx`); `default` means 1024 |
+| `MEM_STARTUP` | `1024` | Java initial heap in MiB (`-Xms`); capped at `MEM_LIMIT` |
+
+The `MONGO_*` variables are only used when `/config/data/system.properties`
+has no `db.mongo.uri` yet: on a fresh install the file is created, and an
+existing file without database settings gets them appended. An existing
+`db.mongo.uri` is never changed; edit `system.properties` to change it.
+
+Java runs with the options Ubiquiti and linuxserver use (`-XX:+UseParallelGC`,
+`-XX:+ExitOnOutOfMemoryError`, `-XX:+CrashOnOutOfMemoryError`, UTF-8,
+headless, the `--add-opens` list from Ubiquiti's systemd unit,
+`-Dlog4j2.formatMsgNoLookups=true`), under `tini` as PID 1 so `docker stop`
+shuts it down cleanly.
+
+### Moving from linuxserver/unifi-network-application
+
+This image is a drop-in replacement:
+
+1. Stop the linuxserver container.
+2. Give its `/config` directory to the UID/GID you will run with, for example
+   `chown -R 99:100 /path/to/unifi/config` (linuxserver's image runs as
+   `PUID`/`PGID`, so it may already be right).
+3. Start this image with the same `/config` volume, the same ports and the
+   same MongoDB. The `MONGO_*` variables can stay or go: the existing
+   `system.properties` already has the database settings and is used as is.
+
+`/config/data` (`system.properties`, `keystore`, backups, firmware cache,
+sites) and `/config/logs` are used exactly where linuxserver's image keeps
+them. The application's own links are the same: `/usr/lib/unifi/data` and
+`/usr/lib/unifi/logs` point into `/config`; `/usr/lib/unifi/run` points to
+`/tmp/unifi` instead of `/run/unifi`, so the root filesystem can stay
+read-only. Updating the application is done by pulling a newer tag, as with
+linuxserver.
+
+To go back, start the linuxserver image on the same `/config` again.
+
+## Build it yourself
 
 ```sh
-docker run -d --name unifi-os-server \
-  --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
-  --cap-drop ALL \
-  --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
-  --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --cap-add KILL \
-  --cap-add NET_BIND_SERVICE --cap-add NET_RAW --cap-add NET_ADMIN \
-  --pids-limit 4096 \
-  --tmpfs /run:exec --tmpfs /run/lock --tmpfs /tmp:exec \
-  --tmpfs /var/lib/journal --tmpfs /var/opt/unifi/tmp:size=64m \
-  -e UOS_SYSTEM_IP=192.0.2.11 \
-  -v "$PWD/data/persistent:/persistent" -v "$PWD/data/var-log:/var/log" \
-  -v "$PWD/data/data:/data" -v "$PWD/data/srv:/srv" \
-  -v "$PWD/data/unifi:/var/lib/unifi" -v "$PWD/data/mongodb:/var/lib/mongodb" \
-  -v "$PWD/data/rabbitmq-ssl:/etc/rabbitmq/ssl" \
-  -p 443:443 -p 8080:8080 -p 3478:3478/udp -p 10003:10003/udp \
-  -p 8444:8444 -p 6789:6789 -p 5514:5514/udp \
-  --restart unless-stopped \
-  ghcr.io/thedudearinoabides/unifi-os-server:latest
+v=10.6.109
+file=9f76-debian-10.6.109-4677f4e1-43c8-4302-ad07-de4a0af832c9.deb
+sha=bbbd514b786c27bfc13c2e075e0ecd3b279dab12aa80077b4b351c3501662bf2
+docker buildx build --platform linux/amd64 \
+  --build-arg UNIFI_VERSION="$v" \
+  --build-arg UNIFI_VERSION_FULL="$v" \
+  --build-arg UNIFI_DEB_FILE="$file" \
+  --build-arg UNIFI_DEB_SHA256="$sha" \
+  -t unifi-network:"$v" --load .
 ```
 
-Do not add `--security-opt no-new-privileges`, `--read-only` or `--user`;
-see [Hardening](#hardening) for why each breaks UniFi OS.
-
-## Environment
-
-| Variable | Required | Meaning |
-|---|---|---|
-| `UOS_SYSTEM_IP` | yes | IP or hostname UniFi devices use to reach the server |
-| `UOS_UUID` | no | controller UUID; generated once and kept in `/data` if unset |
+`scripts/resolve-release.sh` prints the current values for these build
+arguments from Ubiquiti's firmware API.
