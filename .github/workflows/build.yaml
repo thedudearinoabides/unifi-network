@@ -33,7 +33,7 @@ concurrency:
 
 jobs:
   image:
-    uses: thedudearinoabides/container-ci/.github/workflows/image.yaml@489195ed7c10df8536f65d71a97bbbfd78d96fbf # v1.0.0
+    uses: thedudearinoabides/container-ci/.github/workflows/image.yaml@53daf2a9b12f25e57e6dd31f40cb1f015ec9a6bc # v1.1.0
     permissions:
       contents: read
       packages: write
@@ -49,3 +49,11 @@ jobs:
       os-label: "OS packages and this repository's layer"
       test-timeout: 45
       rescan: ${{ inputs.rescan == true }}
+
+  # GitHub stops scheduled workflows after 60 days without repository
+  # activity; this re-enables them (only this job gets actions: write).
+  keepalive:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    uses: thedudearinoabides/container-ci/.github/workflows/keepalive.yaml@53daf2a9b12f25e57e6dd31f40cb1f015ec9a6bc # v1.1.0
+    permissions:
+      actions: write

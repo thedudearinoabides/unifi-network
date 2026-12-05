@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   code-scan:
-    uses: thedudearinoabides/container-ci/.github/workflows/code-scan.yaml@489195ed7c10df8536f65d71a97bbbfd78d96fbf # v1.0.0
+    uses: thedudearinoabides/container-ci/.github/workflows/code-scan.yaml@53daf2a9b12f25e57e6dd31f40cb1f015ec9a6bc # v1.1.0
     permissions:
       contents: read
       security-events: write
