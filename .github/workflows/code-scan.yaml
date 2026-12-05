@@ -1,14 +1,9 @@
 name: code-scan
 
-# Static analysis of everything in this repository, on every push (any
-# branch) and every pull request. Every scanner uploads SARIF to the
-# repository's Security tab (code scanning) and fails the run on findings.
-#
-#   shellcheck  all shell scripts (bash and POSIX sh)
-#   hadolint    the Dockerfile
-#   zizmor      GitHub Actions workflows (injection, permissions, pinning...)
-#   codeql      GitHub Actions workflows (and any Python added later)
-#   trivy       secrets and misconfiguration across the repository
+# Static analysis of this repository (ShellCheck, Hadolint, zizmor, CodeQL,
+# Trivy) with the shared workflow in thedudearinoabides/container-ci, on
+# every push (any branch), every pull request and weekly. Results go to the
+# Security tab; findings fail the run.
 
 on:
   push:
@@ -25,166 +20,9 @@ concurrency:
   group: code-scan-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  SHELLCHECK_VERSION: v0.11.0
-  SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
-  HADOLINT_VERSION: v2.15.1
-  HADOLINT_SHA256: c7187db94eeeeca956519a6af171adc31453941a1e777961f6e680f697c8c507
-  ZIZMOR_VERSION: 1.33.1
-  # SARIF can only be uploaded with a token that has security-events: write,
-  # which pull requests from forks never get.
-  CAN_UPLOAD: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
-
 jobs:
-  shellcheck:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+  code-scan:
+    uses: thedudearinoabides/container-ci/.github/workflows/code-scan.yaml@489195ed7c10df8536f65d71a97bbbfd78d96fbf # v1.0.0
     permissions:
       contents: read
       security-events: write
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install ShellCheck (pinned, checksum verified)
-        run: |
-          curl -fsSL -o sc.tar.xz "https://github.com/koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
-          echo "${SHELLCHECK_SHA256}  sc.tar.xz" | sha256sum -c -
-          tar -xJf sc.tar.xz
-          sudo install -m 0755 "shellcheck-${SHELLCHECK_VERSION}/shellcheck" /usr/local/bin/shellcheck
-          shellcheck --version
-
-      - name: Scan
-        run: |
-          mapfile -t files < <(git ls-files '*.sh'; git grep -lE '^#!(/usr/bin/env (ba)?sh|/bin/(ba)?sh)' -- ':!*.sh')
-          printf 'checking %s\n' "${files[@]}"
-          shellcheck --format=json1 "${files[@]}" > shellcheck.json || true
-          bash scripts/shellcheck-sarif.sh shellcheck.json > shellcheck.sarif
-          shellcheck --severity=style "${files[@]}"
-
-      - name: Upload SARIF
-        if: always() && hashFiles('shellcheck.sarif') != '' && env.CAN_UPLOAD == 'true'
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        with:
-          sarif_file: shellcheck.sarif
-          category: shellcheck
-
-  hadolint:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      security-events: write
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Hadolint (pinned, checksum verified)
-        run: |
-          curl -fsSL -o hadolint "https://github.com/hadolint/hadolint/releases/download/${HADOLINT_VERSION}/hadolint-linux-x86_64"
-          echo "${HADOLINT_SHA256}  hadolint" | sha256sum -c -
-          sudo install -m 0755 hadolint /usr/local/bin/hadolint
-
-      - name: Scan
-        run: |
-          hadolint --format sarif Dockerfile > hadolint.sarif || true
-          hadolint --failure-threshold info Dockerfile
-
-      - name: Upload SARIF
-        if: always() && hashFiles('hadolint.sarif') != '' && env.CAN_UPLOAD == 'true'
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        with:
-          sarif_file: hadolint.sarif
-          category: hadolint
-
-  zizmor:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      security-events: write
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: false
-
-      - name: Install zizmor (pinned)
-        run: uv tool install "zizmor==${ZIZMOR_VERSION}"
-
-      - name: Scan
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          zizmor --format sarif .github/ > zizmor.sarif || true
-          zizmor --min-severity low .github/
-
-      - name: Upload SARIF
-        if: always() && hashFiles('zizmor.sarif') != '' && env.CAN_UPLOAD == 'true'
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        with:
-          sarif_file: zizmor.sarif
-          category: zizmor
-
-  codeql:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      security-events: write
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Initialize CodeQL
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        with:
-          languages: actions
-          queries: security-extended
-
-      - name: Analyze
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        with:
-          category: codeql-actions
-          upload: ${{ env.CAN_UPLOAD == 'true' && 'always' || 'never' }}
-
-  trivy-repo:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      security-events: write
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up Trivy
-        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
-        with:
-          version: v0.76.2
-          cache: true
-
-      - name: Scan (secrets, misconfiguration, dependencies)
-        run: |
-          trivy fs --scanners vuln,secret,misconfig --format sarif --output trivy-repo.sarif . || true
-          trivy fs --scanners vuln,secret,misconfig --severity LOW,MEDIUM,HIGH,CRITICAL --exit-code 1 .
-
-      - name: Upload SARIF
-        if: always() && hashFiles('trivy-repo.sarif') != '' && env.CAN_UPLOAD == 'true'
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        with:
-          sarif_file: trivy-repo.sarif
-          category: trivy-repo

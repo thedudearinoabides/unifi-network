@@ -1,30 +1,15 @@
 name: build-scan-publish
 
-# Runs on every push (any branch), every pull request, daily, and on demand.
+# Builds, scans, tests, signs and publishes the UniFi Network application image with the shared
+# pipeline in thedudearinoabides/container-ci (image.yaml), on every push
+# (any branch), every pull request, daily, and on demand. Publishing happens
+# only on main, in the protected "registry" environment.
 #
-#   resolve  asks Ubiquiti's firmware API for the newest UniFi Network
-#            application release (one Debian package for all architectures),
-#            downloads it and checks it against Ubiquiti's SHA-256 and the
-#            Java version the image installs. On the daily schedule, if that
-#            version is already published, nothing is built: the published
-#            image is rescanned instead.
-#   rescan   (daily, no new release) scans the published image again with the
-#            latest vulnerability database; same report and gate as a build.
-#   test     every push and pull request: one job per architecture on a native
-#            runner (no QEMU). Builds the image (package checksum verified in
-#            the build), scans everything, fails on fixable MEDIUM/HIGH/CRITICAL
-#            vulnerabilities outside Ubiquiti's own files, and runs the image
-#            with the hardened options against a real MongoDB 7.0 until the
-#            application is up, then restarts it. Nothing is pushed.
-#   push     main only, in the protected "registry" environment: rebuilds the
-#            tested image from cache, checks it is identical to the tested
-#            one, pushes it by digest, and attaches build provenance, SBOM
-#            and vulnerability attestations.
-#   publish  main only, "registry" environment: creates the multi-arch
-#            manifest, tags <version>, <major>.<minor>, <major>, latest,
-#            <version>-<date>, signs it with Sigstore (keyless) and attests
-#            its provenance.
-# A failed run leaves the previously published tags untouched.
+# What this repository provides to it: the Dockerfile, scripts/release.sh
+# (newest upstream release and build arguments), scripts/smoke-test.sh and
+# .trivy-vendor-paths. Daily, an already-published release is rescanned and,
+# when a fixable vulnerability appears, rebuilt with current packages and
+# republished. See https://github.com/thedudearinoabides/container-ci
 
 on:
   push:
@@ -33,6 +18,11 @@ on:
   schedule:
     - cron: "23 9 * * *"
   workflow_dispatch:
+    inputs:
+      rescan:
+        description: Behave like the daily run (rescan the published release; rebuild only on fixable findings)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -41,390 +31,21 @@ concurrency:
   group: build-scan-publish-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
-env:
-  REGISTRY: ghcr.io
-
 jobs:
-  resolve:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    outputs:
-      version: ${{ steps.release.outputs.version }}
-      full: ${{ steps.release.outputs.full }}
-      major: ${{ steps.release.outputs.major }}
-      minor: ${{ steps.release.outputs.minor }}
-      file: ${{ steps.release.outputs.file }}
-      sha256: ${{ steps.release.outputs.sha256 }}
-      image: ${{ steps.name.outputs.image }}
-      build: ${{ steps.need.outputs.build }}
-      publish: ${{ steps.need.outputs.publish }}
-      epoch: ${{ steps.need.outputs.epoch }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Image name
-        id: name
-        run: echo "image=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
-
-      - name: Latest UniFi Network release
-        id: release
-        run: bash scripts/resolve-release.sh
-
-      - name: Download package and verify it
-        env:
-          URL: ${{ steps.release.outputs.url }}
-          SHA256: ${{ steps.release.outputs.sha256 }}
-          VERSION: ${{ steps.release.outputs.version }}
-        run: bash scripts/verify-package.sh "$URL" "$SHA256" "$VERSION"
-
-      - name: Build and publish needed?
-        id: need
-        env:
-          EVENT: ${{ github.event_name }}
-          REF: ${{ github.ref }}
-          IMAGE: ${{ steps.name.outputs.image }}
-          VERSION: ${{ steps.release.outputs.version }}
-        run: |
-          if [ "$EVENT" != "schedule" ]; then
-            build=true;  why="triggered by $EVENT"
-          elif docker buildx imagetools inspect "${IMAGE}:${VERSION}" >/dev/null 2>&1; then
-            build=false; why="${VERSION} is already published; rescanning it instead"
-          else
-            build=true;  why="new UniFi Network release ${VERSION}"
-          fi
-          publish=false
-          if [ "$build" = true ] && [ "$REF" = refs/heads/main ] && [ "$EVENT" != pull_request ]; then
-            publish=true
-          fi
-          {
-            echo "build=$build"
-            echo "publish=$publish"
-            echo "epoch=$(date -u +%s)"
-          } >> "$GITHUB_OUTPUT"
-          echo "UniFi Network **${VERSION}**. Build: **$build** ($why). Publish to the registry: **$publish** (main only)." >> "$GITHUB_STEP_SUMMARY"
-
-  rescan:
-    needs: resolve
-    if: needs.resolve.outputs.build == 'false'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [amd64, arm64]
-    permissions:
-      contents: read
-      security-events: write
-    env:
-      REF: ${{ needs.resolve.outputs.image }}:${{ needs.resolve.outputs.version }}
-      PLATFORM: linux/${{ matrix.arch }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up Trivy
-        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
-        with:
-          version: v0.76.2
-          cache: true
-
-      - name: Vulnerability report (everything, including Ubiquiti's files)
-        run: bash scripts/scan.sh report "$REF" "$PLATFORM" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload SARIF
-        if: always() && hashFiles('trivy.sarif') != ''
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        with:
-          sarif_file: trivy.sarif
-          category: trivy-image-${{ matrix.arch }}
-
-      - name: Scan gate (fail on fixable MEDIUM or higher outside Ubiquiti's files)
-        run: bash scripts/scan.sh gate "$REF" "$PLATFORM"
-
-      - name: Keep scan report
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: trivy-report-${{ matrix.arch }}
-          path: |
-            trivy.json
-            trivy.txt
-            trivy.sarif
-          if-no-files-found: ignore
-          retention-days: 30
-
-  test:
-    needs: resolve
-    if: needs.resolve.outputs.build == 'true'
-    timeout-minutes: 45
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    permissions:
-      contents: read
-      security-events: write
-    env:
-      VERSION: ${{ needs.resolve.outputs.version }}
-      PLATFORM: linux/${{ matrix.arch }}
-      SAME_REPO: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Build
-        uses: $/.github/actions/build-image
-        with:
-          arch: ${{ matrix.arch }}
-          version: ${{ needs.resolve.outputs.version }}
-          full-version: ${{ needs.resolve.outputs.full }}
-          file: ${{ needs.resolve.outputs.file }}
-          sha256: ${{ needs.resolve.outputs.sha256 }}
-          source-date-epoch: ${{ needs.resolve.outputs.epoch }}
-          cache-write: "true"
-
-      - name: Set up Trivy
-        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
-        with:
-          version: v0.76.2
-          cache: true
-
-      # Full scan of everything in the image, Ubiquiti's files included, so
-      # users can see exactly what they are running: run summary, Security
-      # tab, artifacts and (on main) a signed attestation.
-      - name: Vulnerability report (everything, including Ubiquiti's files)
-        run: bash scripts/scan.sh report "unifi-network:${VERSION}" "$PLATFORM" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload SARIF
-        if: always() && hashFiles('trivy.sarif') != '' && env.SAME_REPO == 'true'
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        with:
-          sarif_file: trivy.sarif
-          category: trivy-image-${{ matrix.arch }}
-
-      # Blocks only on findings we can fix: a fix must exist, and the
-      # component must not be one of Ubiquiti's own files
-      # (.trivy-vendor-paths). Those are still in the report above.
-      - name: Scan gate (fail on fixable MEDIUM or higher outside Ubiquiti's files)
-        run: bash scripts/scan.sh gate "unifi-network:${VERSION}" "$PLATFORM"
-
-      - name: Smoke test (hardened runtime, real MongoDB 7.0, restart)
-        run: bash scripts/smoke-test.sh "unifi-network:${VERSION}"
-
-      - name: SBOM
-        run: trivy image --image-src docker --format spdx-json --output sbom.spdx.json "unifi-network:${VERSION}"
-
-      - name: Record tested image
-        run: |
-          mkdir -p tested
-          docker image inspect --format '{{.Id}}' "unifi-network:${VERSION}" > tested/image-id
-          cp vuln.cosign.json sbom.spdx.json tested/
-
-      - name: Upload tested image record
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: tested-${{ matrix.arch }}
-          path: tested/
-          retention-days: 1
-
-      - name: Keep scan report
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: trivy-report-${{ matrix.arch }}
-          path: |
-            trivy.json
-            trivy.txt
-            trivy.sarif
-            sbom.spdx.json
-            runtime-report.md
-          if-no-files-found: ignore
-          retention-days: 30
-
-  push:
-    needs: [resolve, test]
-    if: needs.resolve.outputs.publish == 'true'
-    environment: registry
-    timeout-minutes: 30
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
+  image:
+    uses: thedudearinoabides/container-ci/.github/workflows/image.yaml@489195ed7c10df8536f65d71a97bbbfd78d96fbf # v1.0.0
     permissions:
       contents: read
       packages: write
       id-token: write
       attestations: write
-    env:
-      IMAGE: ${{ needs.resolve.outputs.image }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Download tested image record
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: tested-${{ matrix.arch }}
-          path: tested
-
-      - name: Log in to GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # Same inputs, build time and cache as the tested build.
-      - name: Rebuild from cache and push by digest
-        id: build
-        uses: $/.github/actions/build-image
-        with:
-          arch: ${{ matrix.arch }}
-          version: ${{ needs.resolve.outputs.version }}
-          full-version: ${{ needs.resolve.outputs.full }}
-          file: ${{ needs.resolve.outputs.file }}
-          sha256: ${{ needs.resolve.outputs.sha256 }}
-          source-date-epoch: ${{ needs.resolve.outputs.epoch }}
-          image: ${{ needs.resolve.outputs.image }}
-          push: "true"
-
-      - name: Pushed image is the tested image
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          tested="$(cat tested/image-id)"
-          pushed="$(docker buildx imagetools inspect --raw "${IMAGE}@${DIGEST}" | jq -r .config.digest)"
-          echo "tested=$tested pushed=$pushed"
-          [ "$tested" = "$pushed" ] || { echo "pushed image differs from the tested image" >&2; exit 1; }
-
-      - name: Attest SBOM
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-name: ${{ env.IMAGE }}
-          subject-digest: ${{ steps.build.outputs.digest }}
-          sbom-path: tested/sbom.spdx.json
-          push-to-registry: true
-
-      - name: Attest build provenance
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-name: ${{ env.IMAGE }}
-          subject-digest: ${{ steps.build.outputs.digest }}
-          push-to-registry: true
-          create-storage-record: false
-
-      - name: Install cosign
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-
-      # Signed copy of the full vulnerability scan, attached to the image.
-      - name: Attest vulnerability scan
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: cosign attest --yes --type vuln --predicate tested/vuln.cosign.json "${IMAGE}@${DIGEST}"
-
-      - name: Record digest
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-          ARCH: ${{ matrix.arch }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/digests"
-          echo "$DIGEST" > "$RUNNER_TEMP/digests/$ARCH"
-
-      - name: Upload digest
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: digest-${{ matrix.arch }}
-          path: ${{ runner.temp }}/digests/${{ matrix.arch }}
-          retention-days: 1
-
-  publish:
-    needs: [resolve, push]
-    if: needs.resolve.outputs.publish == 'true'
-    environment: registry
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      packages: write
-      id-token: write
-      attestations: write
-    env:
-      IMAGE: ${{ needs.resolve.outputs.image }}
-      VERSION: ${{ needs.resolve.outputs.version }}
-      FULL: ${{ needs.resolve.outputs.full }}
-      MAJOR: ${{ needs.resolve.outputs.major }}
-      MINOR: ${{ needs.resolve.outputs.minor }}
-    steps:
-      - name: Download digests
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: digest-*
-          path: ${{ runner.temp }}/digests
-          merge-multiple: true
-
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Log in to GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Create multi-arch manifest and tags
-        id: manifest
-        run: |
-          set -euo pipefail
-          dated="${VERSION}-$(date -u +%Y%m%d)"
-          srcs=()
-          for f in "$RUNNER_TEMP"/digests/*; do srcs+=("${IMAGE}@$(cat "$f")"); done
-          [ "${#srcs[@]}" -eq 2 ] || { echo "expected 2 architecture digests, got ${#srcs[@]}" >&2; exit 1; }
-          docker buildx imagetools create \
-            -t "${IMAGE}:${VERSION}" -t "${IMAGE}:${MINOR}" -t "${IMAGE}:${MAJOR}" \
-            -t "${IMAGE}:latest" -t "${IMAGE}:${dated}" \
-            "${srcs[@]}"
-          digest="$(docker buildx imagetools inspect "${IMAGE}:${VERSION}" --format '{{json .Manifest}}' | jq -r .digest)"
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          {
-            echo "### Published ${IMAGE}"
-            echo "UniFi Network **${FULL}** for linux/amd64 and linux/arm64, manifest \`${digest}\`"
-            echo "Tags: \`${VERSION}\`, \`${MINOR}\`, \`${MAJOR}\`, \`latest\`, \`${dated}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      # SLSA build provenance for the multi-arch manifest, so
-      # "gh attestation verify oci://<image>:<tag>" works on any tag.
-      - name: Attest build provenance (manifest)
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-name: ${{ env.IMAGE }}
-          subject-digest: ${{ steps.manifest.outputs.digest }}
-          push-to-registry: true
-          create-storage-record: false
-
-      - name: Install cosign
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-
-      - name: Sign manifest and both architecture images (keyless)
-        env:
-          DIGEST: ${{ steps.manifest.outputs.digest }}
-        run: cosign sign --yes --recursive "${IMAGE}@${DIGEST}"
+      security-events: write
+    with:
+      name: unifi-network
+      title: "UniFi Network application"
+      description: "Hardened, minimal UniFi Network application (standalone controller) on Wolfi"
+      licenses: NOASSERTION
+      vendor-label: "Ubiquiti's files"
+      os-label: "OS packages and this repository's layer"
+      test-timeout: 45
+      rescan: ${{ inputs.rescan == true }}
