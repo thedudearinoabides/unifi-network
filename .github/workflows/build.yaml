@@ -33,7 +33,7 @@ concurrency:
 
 jobs:
   image:
-    uses: thedudearinoabides/container-ci/.github/workflows/image.yaml@e1db7bb66e08bcddebc4014971b466a14837e018 # v1.0.0
+    uses: thedudearinoabides/container-ci/.github/workflows/image.yaml@489195ed7c10df8536f65d71a97bbbfd78d96fbf # v1.0.0
     permissions:
       contents: read
       packages: write
