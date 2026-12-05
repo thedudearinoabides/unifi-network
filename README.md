@@ -32,7 +32,8 @@ What makes it different from most UniFi Network images:
 
 ## How the image is made
 
-The [build workflow](.github/workflows/build.yaml) runs on every push and
+The [build workflow](.github/workflows/build.yaml), which calls the shared
+[container-ci](https://github.com/thedudearinoabides/container-ci) pipeline, runs on every push and
 pull request, daily, and on demand:
 
 1. Asks Ubiquiti's firmware API (`fw-update.ubnt.com`, product
@@ -110,7 +111,9 @@ The image signature:
 
 ```sh
 cosign verify ghcr.io/thedudearinoabides/unifi-network:latest \
-  --certificate-identity-regexp '^https://github.com/thedudearinoabides/unifi-network/\.github/workflows/build\.yaml@refs/heads/main$' \
+  --certificate-identity-regexp '^https://github\.com/thedudearinoabides/container-ci/\.github/workflows/image\.yaml@' \
+  --certificate-github-workflow-repository thedudearinoabides/unifi-network \
+  --certificate-github-workflow-ref refs/heads/main \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
@@ -141,7 +144,8 @@ results are published so you can decide for yourself:
 
   ```sh
   cosign verify-attestation --type vuln \
-    --certificate-identity-regexp '^https://github.com/thedudearinoabides/unifi-network/' \
+    --certificate-identity-regexp '^https://github\.com/thedudearinoabides/container-ci/\.github/workflows/image\.yaml@' \
+    --certificate-github-workflow-repository thedudearinoabides/unifi-network \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
     ghcr.io/thedudearinoabides/unifi-network:latest | jq -r .payload | base64 -d | jq .predicate
   ```

@@ -94,9 +94,13 @@ ENV JAVA_HOME=/usr/lib/jvm/java-${JAVA_MAJOR}-openjdk \
 # application logs an error at every start), tini as PID 1, and OpenBSD
 # netcat for the healthcheck and the first-start wait for MongoDB (Wolfi's
 # busybox has neither wget nor nc). The shell is busybox from wolfi-base.
+# wolfi-base pins each package it ships to an exact version in
+# /etc/apk/world, which turns "apk upgrade" into a no-op; the pins are
+# dropped first so fixes published since the base image apply.
 ARG APK_REFRESH=manual
 RUN echo "apk refresh ${APK_REFRESH}" >/dev/null; \
     set -eu; \
+    sed -i -E 's/[=<>~].*$//' /etc/apk/world; \
     apk upgrade --no-cache; \
     apk add --no-cache \
       "openjdk-${JAVA_MAJOR}-jre-headless~${JAVA_MAJOR}" \
