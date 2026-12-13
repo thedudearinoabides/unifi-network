@@ -14,7 +14,7 @@
 # The image runs as any non-root UID/GID (--user) with a read-only root
 # filesystem; only /config and /tmp are written to.
 
-FROM cgr.dev/chainguard/wolfi-base@sha256:f451ed0bb366a673c00f8c785c525714aee443096c7e2376b7b98aa0b74c88d7 AS fetch
+FROM cgr.dev/chainguard/wolfi-base@sha256:bfabb3bc945076de490603cd5bd0592c5cc1ae32b5f98450816754a08bd0ab3b AS fetch
 
 SHELL ["/bin/ash", "-eo", "pipefail", "-c"]
 
@@ -74,7 +74,7 @@ RUN set -eu; \
     chown 65532:65532 /out/config; \
     chmod 0750 /out/config
 
-FROM cgr.dev/chainguard/wolfi-base@sha256:f451ed0bb366a673c00f8c785c525714aee443096c7e2376b7b98aa0b74c88d7
+FROM cgr.dev/chainguard/wolfi-base@sha256:bfabb3bc945076de490603cd5bd0592c5cc1ae32b5f98450816754a08bd0ab3b
 
 # The Java major version the UniFi package depends on (its control file);
 # CI refuses to build when the two disagree (scripts/verify-package.sh).
